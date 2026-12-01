@@ -50,6 +50,7 @@ async def detect_still_image(
         )
 
     b64_str = payload.image.strip()
+    payload.image = ""  # Release multi-MB base64 input string before decoding & inference
     if "," in b64_str:
         b64_str = b64_str.split(",", 1)[1]
 
@@ -60,6 +61,8 @@ async def detect_still_image(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid base64 image data.",
         ) from exc
+    finally:
+        del b64_str
 
     if len(frame_bytes) > MAX_STILL_IMAGE_BYTES:
         raise HTTPException(
@@ -68,6 +71,7 @@ async def detect_still_image(
         )
 
     result = await asyncio.to_thread(vision_pipeline.detect_still_image, frame_bytes, payload.mode)
+    del frame_bytes
 
     if result.is_genuine_ai and payload.session_id is not None:
         session = db.scalar(

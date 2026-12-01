@@ -1,13 +1,21 @@
 from __future__ import annotations
 
+import ctypes
 import gc
+import io
 import logging
 import os
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+# Cap OpenMP/BLAS thread pools before numpy/torch/cv2 import to prevent
+# per-thread arena RSS bloat inside multi-core Linux containers (e.g. Render 512 MB).
+for _thread_env in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_thread_env, "1")
 
 logger = logging.getLogger("gatheriq.cv")
 
@@ -122,6 +130,49 @@ def _resize_for_inference(img: Any, cv2_mod: Any, max_dim: int = MAX_INFERENCE_D
     return cv2_mod.resize(img, (new_w, new_h), interpolation=cv2_mod.INTER_AREA)
 
 
+def _select_jpeg_decode_flag(frame_bytes: bytes, cv2_mod: Any) -> int:
+    """Use OpenCV DCT downscaling on oversized JPEGs to avoid multi-megapixel bitmap spikes."""
+    flag = cv2_mod.IMREAD_COLOR
+    if len(frame_bytes) < 2 or frame_bytes[:2] != b"\xff\xd8":
+        return flag
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(frame_bytes)) as pil_im:
+            max_side = max(pil_im.size)
+        if max_side >= 3200:
+            return getattr(cv2_mod, "IMREAD_REDUCED_COLOR_4", flag)
+        if max_side >= 1600:
+            return getattr(cv2_mod, "IMREAD_REDUCED_COLOR_2", flag)
+    except Exception:
+        pass
+    return flag
+
+
+def _decode_and_resize_image(frame_bytes: bytes, cv2_mod: Any, np_mod: Any) -> Any:
+    """Decode raw image bytes with minimal transient RAM and resize to <= MAX_INFERENCE_DIM."""
+    decode_flag = _select_jpeg_decode_flag(frame_bytes, cv2_mod)
+    nparr = np_mod.frombuffer(frame_bytes, np_mod.uint8)
+    img = cv2_mod.imdecode(nparr, decode_flag)
+    del nparr
+    if img is None:
+        return None
+    resized = _resize_for_inference(img, cv2_mod)
+    if resized is not img:
+        del img
+    return resized
+
+
+def _reclaim_memory() -> None:
+    """Run garbage collection and return freed heap pages to the OS on Linux."""
+    gc.collect()
+    if sys.platform.startswith("linux"):
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
+
+
 def _normalize_mode(mode: str | None) -> str:
     return "crowd" if mode == "crowd" else "standard"
 
@@ -199,8 +250,8 @@ class SessionVisionTracker:
             import cv2
             import numpy as np
 
-            nparr = np.frombuffer(frame_bytes, np.uint8)
-            img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+            img = _decode_and_resize_image(frame_bytes, cv2, np)
+            del frame_bytes
             if img is None:
                 return DetectionResult(
                     total_count=self.counter.total_count,
@@ -211,7 +262,6 @@ class SessionVisionTracker:
                     message="Invalid or corrupted image frame.",
                 )
 
-            img = _resize_for_inference(img, cv2)
             frame_h, frame_w = img.shape[:2]
             use_crowd = self.mode == "crowd"
 
@@ -353,10 +403,19 @@ class VisionPipeline:
     def _initialize_model(self) -> None:
         try:
             import numpy as np  # noqa: F401
-            import cv2  # noqa: F401
+            import cv2
+            import torch
             from ultralytics import YOLO
 
-            logger.info("Loading YOLO model: %s", self.model_name)
+            cpu_threads = max(1, int(os.getenv("GATHERIQ_TORCH_THREADS", "1")))
+            try:
+                torch.set_num_threads(cpu_threads)
+                torch.set_num_interop_threads(1)
+            except RuntimeError:
+                pass
+            cv2.setNumThreads(1)
+
+            logger.info("Loading YOLO model: %s (cpu_threads=%d)", self.model_name, cpu_threads)
             self.model = YOLO(self.model_name)
             self.is_ready = True
             self.status_message = "Ready (YOLO + ByteTrack active)"
@@ -370,20 +429,40 @@ class VisionPipeline:
             self.status_message = f"Failed to load vision model: {exc}"
             logger.error("VisionPipeline init error: %s", exc)
 
+    def _predict_boxes(self, model: Any, img: Any, *, classes: list[int] | None = None) -> Any:
+        """Run serialized inference under inference_mode and release predictor buffers immediately."""
+        import torch
+
+        predict_kwargs: dict[str, Any] = {
+            "source": img,
+            "conf": self.conf_threshold,
+            "imgsz": MAX_INFERENCE_DIM,
+            "verbose": False,
+        }
+        if classes is not None:
+            predict_kwargs["classes"] = classes
+
+        with torch.inference_mode():
+            results = model.predict(**predict_kwargs)
+
+        boxes_np = None
+        if results and len(results) > 0 and results[0].boxes is not None:
+            boxes_np = results[0].boxes.cpu().numpy()
+
+        # Clear Ultralytics predictor cached references so per-request tensors/images do not linger.
+        del results
+        predictor = getattr(model, "predictor", None)
+        if predictor is not None:
+            predictor.results = None
+            predictor.batch = None
+        return boxes_np
+
     def detect_persons(self, img: Any) -> Any:
         """Run YOLOv8 inference strictly filtered to COCO class 0 (person)."""
-        if not self.is_ready or self.model is None:
-            return None
-        results = self.model.predict(
-            source=img,
-            classes=[0],
-            conf=self.conf_threshold,
-            imgsz=MAX_INFERENCE_DIM,
-            verbose=False,
-        )
-        if results and len(results) > 0 and results[0].boxes is not None:
-            return results[0].boxes.cpu().numpy()
-        return None
+        with self._model_lock:
+            if not self.is_ready or self.model is None:
+                return None
+            return self._predict_boxes(self.model, img, classes=[0])
 
     def create_session_tracker(
         self,
@@ -479,17 +558,10 @@ class VisionPipeline:
             if model is None:
                 return None
             self._crowd_last_used = time.monotonic()
-            results = model.predict(
-                source=img,
-                conf=self.conf_threshold,
-                imgsz=MAX_INFERENCE_DIM,
-                verbose=False,
-            )
+            boxes_np = self._predict_boxes(model, img)
             self._crowd_last_used = time.monotonic()
             self._schedule_crowd_unload()
-            if results and len(results) > 0 and results[0].boxes is not None:
-                return results[0].boxes.cpu().numpy()
-            return None
+            return boxes_np
 
     def detect_still_image(self, frame_bytes: bytes, mode: str = "standard") -> StillImageDetectionResult:
         """
@@ -529,8 +601,8 @@ class VisionPipeline:
             import cv2
             import numpy as np
 
-            nparr = np.frombuffer(frame_bytes, np.uint8)
-            img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+            img = _decode_and_resize_image(frame_bytes, cv2, np)
+            del frame_bytes
             if img is None:
                 return StillImageDetectionResult(
                     count=0,
@@ -539,11 +611,10 @@ class VisionPipeline:
                     message="Invalid or corrupted image file.",
                 )
 
-            img = _resize_for_inference(img, cv2)
             frame_h, frame_w = img.shape[:2]
-            annotated = img.copy()
 
             boxes_np = self.detect_crowd_heads(img) if use_crowd else self.detect_persons(img)
+            annotated = img
             out_boxes: list[dict[str, Any]] = []
             confidences: list[float] = []
 
@@ -581,6 +652,8 @@ class VisionPipeline:
                 raise RuntimeError("Failed to encode annotated JPEG image.")
             b64_out = base64.b64encode(jpg_buf.tobytes()).decode("ascii")
             annotated_uri = f"data:image/jpeg;base64,{b64_out}"
+            del jpg_buf, annotated, img, boxes_np, b64_out
+            _reclaim_memory()
 
             avg_conf = sum(confidences) / len(confidences) if confidences else 0.0
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)

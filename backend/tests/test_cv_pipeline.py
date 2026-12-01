@@ -314,3 +314,44 @@ def test_websocket_live_dense_crowd_mode_switch(client, auth_headers_a):
         assert det["is_genuine_ai"] is True
         assert det["count_source"] == "ai"
         assert "Dense Crowd AI" in det["message"]
+
+
+def test_predictor_buffers_released_and_large_jpeg_downscaled():
+    """Verify Ultralytics predictor references are cleared and oversized JPEGs decode safely."""
+    import cv2
+    import ultralytics
+
+    assets_dir = os.path.join(os.path.dirname(ultralytics.__file__), "assets")
+    bus_path = os.path.join(assets_dir, "bus.jpg")
+    if not os.path.exists(bus_path):
+        return
+
+    orig_img = cv2.imread(bus_path)
+    assert orig_img is not None
+    large_img = cv2.resize(orig_img, (3240, 4050), interpolation=cv2.INTER_LINEAR)
+    ok, buf = cv2.imencode(".jpg", large_img, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+    assert ok
+
+    res = vision_pipeline.detect_still_image(buf.tobytes(), mode="standard")
+    assert res.is_genuine_ai is True
+    assert res.count >= 1
+    assert max(res.frame_width, res.frame_height) <= 640
+
+    predictor = getattr(vision_pipeline.model, "predictor", None)
+    assert predictor is not None
+    assert predictor.results is None
+    assert predictor.batch is None
+
+
+def test_concurrent_standard_and_unload_locking():
+    """Concurrent detect_still_image calls serialize cleanly under _model_lock."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    frame_bytes = _encode_blank_jpeg(800, 600)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(vision_pipeline.detect_still_image, frame_bytes, "standard")
+        f2 = pool.submit(vision_pipeline.detect_still_image, frame_bytes, "standard")
+        r1, r2 = f1.result(), f2.result()
+
+    assert r1.is_genuine_ai is True and r1.count == 0
+    assert r2.is_genuine_ai is True and r2.count == 0
