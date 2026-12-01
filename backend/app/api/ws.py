@@ -81,14 +81,19 @@ async def attendance_session_websocket(
         initial_total = session.total_count
 
     # Create an isolated per-session tracker so concurrent sessions/churches never share state
-    tracker = vision_pipeline.create_session_tracker(initial_manual_adjustment=initial_total)
-    logger.info("WebSocket connected for session=%s church=%s cv_ready=%s", session_id, church_id, vision_pipeline.is_ready)
+    requested_mode = websocket.query_params.get("mode", "standard")
+    tracker = vision_pipeline.create_session_tracker(
+        initial_manual_adjustment=initial_total,
+        mode=requested_mode,
+    )
+    logger.info("WebSocket connected for session=%s church=%s cv_ready=%s mode=%s", session_id, church_id, vision_pipeline.is_ready, tracker.mode)
 
     await websocket.send_json({
         "type": "connected",
         "session_id": str(session_id),
         "cv_ready": vision_pipeline.is_ready,
         "cv_status": vision_pipeline.status_message,
+        "mode": tracker.mode,
         "current_total": tracker.counter.total_count,
         "ai_unique_count": tracker.counter.ai_unique_count,
         "manual_adjustment": tracker.counter.manual_adjustment,
@@ -112,7 +117,16 @@ async def attendance_session_websocket(
                     if msg_type == "ping":
                         await websocket.send_json({"type": "pong"})
                         continue
+                    elif msg_type == "set_mode":
+                        new_mode = tracker.set_mode(data.get("mode"))
+                        await websocket.send_json({
+                            "type": "mode_updated",
+                            "mode": new_mode,
+                        })
+                        continue
                     elif msg_type == "frame" and "image" in data:
+                        if "mode" in data:
+                            tracker.set_mode(data.get("mode"))
                         b64_str = data["image"]
                         if not isinstance(b64_str, str) or not b64_str:
                             await websocket.send_json({"type": "error", "message": "Invalid frame payload."})
@@ -170,6 +184,7 @@ async def attendance_session_websocket(
                 await websocket.send_json({
                     "type": "detection_result",
                     "session_id": str(session_id),
+                    "mode": result.mode,
                     "total_count": result.total_count,
                     "ai_unique_count": result.ai_unique_count,
                     "manual_adjustment": result.manual_adjustment,

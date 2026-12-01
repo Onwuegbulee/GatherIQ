@@ -1,5 +1,6 @@
 import asyncio
 import base64
+from typing import Literal
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -20,6 +21,7 @@ MAX_STILL_IMAGE_BYTES = 5 * 1024 * 1024  # 5 MB decoded image cap
 class StillImageDetectRequest(BaseModel):
     image: str = Field(..., min_length=1)
     session_id: uuid.UUID | None = None
+    mode: Literal["standard", "crowd"] = "standard"
 
 
 class StillImageDetectResponse(BaseModel):
@@ -65,7 +67,7 @@ async def detect_still_image(
             detail="Image exceeds maximum allowed size (5 MB).",
         )
 
-    result = await asyncio.to_thread(vision_pipeline.detect_still_image, frame_bytes)
+    result = await asyncio.to_thread(vision_pipeline.detect_still_image, frame_bytes, payload.mode)
 
     if result.is_genuine_ai and payload.session_id is not None:
         session = db.scalar(

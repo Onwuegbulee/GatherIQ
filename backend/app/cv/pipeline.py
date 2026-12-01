@@ -1,14 +1,19 @@
 from __future__ import annotations
 
+import gc
 import logging
+import os
+import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger("gatheriq.cv")
 
 MAX_INFERENCE_DIM = 640
 DEFAULT_CONF_THRESHOLD = 0.35
+DEFAULT_CROWD_IDLE_TIMEOUT_S = float(os.getenv("GATHERIQ_CROWD_IDLE_TIMEOUT_S", "60"))
 
 
 @dataclass
@@ -23,6 +28,7 @@ class StillImageDetectionResult:
     frame_height: int = 0
     latency_ms: float = 0.0
     message: str = ""
+    mode: str = "standard"
 
 
 @dataclass
@@ -40,6 +46,7 @@ class DetectionResult:
     frame_height: int = 0
     latency_ms: float = 0.0
     message: str = ""
+    mode: str = "standard"
 
 
 class AttendanceCounter:
@@ -115,6 +122,10 @@ def _resize_for_inference(img: Any, cv2_mod: Any, max_dim: int = MAX_INFERENCE_D
     return cv2_mod.resize(img, (new_w, new_h), interpolation=cv2_mod.INTER_AREA)
 
 
+def _normalize_mode(mode: str | None) -> str:
+    return "crowd" if mode == "crowd" else "standard"
+
+
 class SessionVisionTracker:
     """
     Per-session isolated YOLOv8 + ByteTrack + AttendanceCounter processor.
@@ -127,8 +138,10 @@ class SessionVisionTracker:
         *,
         min_hits: int = 1,
         initial_manual_adjustment: int = 0,
+        mode: str = "standard",
     ) -> None:
         self.pipeline = pipeline
+        self.mode = _normalize_mode(mode)
         self.counter = AttendanceCounter(
             min_hits=min_hits,
             initial_manual_adjustment=initial_manual_adjustment,
@@ -142,6 +155,11 @@ class SessionVisionTracker:
             except Exception as exc:
                 logger.warning("Failed to initialize per-session ByteTrack: %s", exc)
                 self._tracker = None
+
+    def set_mode(self, mode: str | None) -> str:
+        """Switch live detection mode between 'standard' and 'crowd'."""
+        self.mode = _normalize_mode(mode)
+        return self.mode
 
     def reset(self) -> None:
         self.counter.reset()
@@ -195,8 +213,22 @@ class SessionVisionTracker:
 
             img = _resize_for_inference(img, cv2)
             frame_h, frame_w = img.shape[:2]
+            use_crowd = self.mode == "crowd"
 
-            boxes_np = self.pipeline.detect_persons(img)
+            if use_crowd:
+                if self.pipeline._get_crowd_model() is None:
+                    return DetectionResult(
+                        total_count=self.counter.total_count,
+                        ai_unique_count=self.counter.ai_unique_count,
+                        manual_adjustment=self.counter.manual_adjustment,
+                        count_source="unavailable",
+                        is_genuine_ai=False,
+                        mode=self.mode,
+                        message=self.pipeline.crowd_model_error or "Dense crowd AI model is unavailable.",
+                    )
+                boxes_np = self.pipeline.detect_crowd_heads(img)
+            else:
+                boxes_np = self.pipeline.detect_persons(img)
             active_track_ids: list[int] = []
             confidences: list[float] = []
             out_boxes: list[dict[str, Any]] = []
@@ -268,7 +300,8 @@ class SessionVisionTracker:
                 frame_width=frame_w,
                 frame_height=frame_h,
                 latency_ms=latency_ms,
-                message="AI detection active",
+                mode=self.mode,
+                message="Dense Crowd AI (YOLOv8-head) active" if use_crowd else "AI detection active",
             )
         except Exception as exc:
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
@@ -280,6 +313,7 @@ class SessionVisionTracker:
                 count_source="unavailable",
                 is_genuine_ai=False,
                 latency_ms=latency_ms,
+                mode=self.mode,
                 message=f"Frame processing error: {exc}",
             )
 
@@ -290,10 +324,23 @@ class VisionPipeline:
     Detects people only (COCO class 0: person) and provides per-session isolated trackers.
     """
 
-    def __init__(self, model_name: str = "yolov8n.pt", conf_threshold: float = DEFAULT_CONF_THRESHOLD) -> None:
+    def __init__(
+        self,
+        model_name: str = "yolov8n.pt",
+        crowd_model_name: str = "v8n-head.pt",
+        conf_threshold: float = DEFAULT_CONF_THRESHOLD,
+        crowd_idle_timeout_s: float = DEFAULT_CROWD_IDLE_TIMEOUT_S,
+    ) -> None:
         self.model_name = model_name
+        self.crowd_model_name = crowd_model_name
         self.conf_threshold = conf_threshold
+        self.crowd_idle_timeout_s = max(0.0, float(crowd_idle_timeout_s))
+        self._model_lock = threading.RLock()
         self.model: Any = None
+        self.crowd_model: Any = None
+        self.crowd_model_error: str | None = None
+        self._crowd_last_used: float = 0.0
+        self._crowd_unload_timer: threading.Timer | None = None
         self.is_ready = False
         self.status_message = "Initializing"
         self._initialize_model()
@@ -343,22 +390,115 @@ class VisionPipeline:
         *,
         min_hits: int = 1,
         initial_manual_adjustment: int = 0,
+        mode: str = "standard",
     ) -> SessionVisionTracker:
         return SessionVisionTracker(
             self,
             min_hits=min_hits,
             initial_manual_adjustment=initial_manual_adjustment,
+            mode=mode,
         )
 
     def process_frame(self, frame_bytes: bytes) -> DetectionResult:
         return self._default_tracker.process_frame(frame_bytes)
 
-    def detect_still_image(self, frame_bytes: bytes) -> StillImageDetectionResult:
+    def _schedule_crowd_unload(self) -> None:
+        if self.crowd_idle_timeout_s <= 0:
+            return
+        if self._crowd_unload_timer is not None:
+            self._crowd_unload_timer.cancel()
+        timer = threading.Timer(self.crowd_idle_timeout_s, self._unload_crowd_if_idle)
+        timer.daemon = True
+        timer.start()
+        self._crowd_unload_timer = timer
+
+    def _unload_crowd_if_idle(self) -> None:
+        with self._model_lock:
+            if self.crowd_model is None:
+                return
+            idle_for = time.monotonic() - self._crowd_last_used
+            if idle_for >= self.crowd_idle_timeout_s:
+                self.unload_crowd_model()
+            else:
+                remaining = max(0.5, self.crowd_idle_timeout_s - idle_for)
+                timer = threading.Timer(remaining, self._unload_crowd_if_idle)
+                timer.daemon = True
+                timer.start()
+                self._crowd_unload_timer = timer
+
+    def unload_crowd_model(self) -> bool:
+        """Unload the Dense Crowd YOLO head model to reclaim RAM on low-memory hosts."""
+        with self._model_lock:
+            if self._crowd_unload_timer is not None:
+                self._crowd_unload_timer.cancel()
+                self._crowd_unload_timer = None
+            if self.crowd_model is None:
+                return False
+            self.crowd_model = None
+            gc.collect()
+            logger.info("Unloaded Dense Crowd YOLO head model after idle timeout to free RAM.")
+            return True
+
+    def _get_crowd_model(self) -> Any:
+        with self._model_lock:
+            if self.crowd_model is not None:
+                self._crowd_last_used = time.monotonic()
+                self._schedule_crowd_unload()
+                return self.crowd_model
+            if not self.is_ready:
+                return None
+            try:
+                from ultralytics import YOLO
+
+                backend_root = Path(__file__).resolve().parents[2]
+                candidates = [
+                    Path(self.crowd_model_name),
+                    backend_root / self.crowd_model_name,
+                ]
+                resolved = next((p for p in candidates if p.is_file()), None)
+                if resolved is None:
+                    self.crowd_model_error = f"Dense crowd model weights not found ({self.crowd_model_name})."
+                    logger.warning(self.crowd_model_error)
+                    return None
+
+                logger.info("Loading Dense Crowd YOLO head model: %s", resolved)
+                self.crowd_model = YOLO(str(resolved))
+                self.crowd_model_error = None
+                self._crowd_last_used = time.monotonic()
+                self._schedule_crowd_unload()
+                return self.crowd_model
+            except Exception as exc:
+                self.crowd_model_error = f"Failed to load dense crowd model: {exc}"
+                logger.error(self.crowd_model_error)
+                return None
+
+    def detect_crowd_heads(self, img: Any) -> Any:
+        """Run YOLOv8-head inference for dense/overlapping crowds."""
+        with self._model_lock:
+            model = self._get_crowd_model()
+            if model is None:
+                return None
+            self._crowd_last_used = time.monotonic()
+            results = model.predict(
+                source=img,
+                conf=self.conf_threshold,
+                imgsz=MAX_INFERENCE_DIM,
+                verbose=False,
+            )
+            self._crowd_last_used = time.monotonic()
+            self._schedule_crowd_unload()
+            if results and len(results) > 0 and results[0].boxes is not None:
+                return results[0].boxes.cpu().numpy()
+            return None
+
+    def detect_still_image(self, frame_bytes: bytes, mode: str = "standard") -> StillImageDetectionResult:
         """
-        Run genuine YOLOv8 person detection on a single still image in memory,
+        Run genuine YOLOv8 detection on a single still image in memory,
         draw bounding boxes + confidence labels, and return the annotated JPEG as a data URI.
+        mode="standard" uses yolov8n.pt (COCO person); mode="crowd" uses v8n-head.pt (dense crowd heads).
         """
         t0 = time.perf_counter()
+        use_crowd = mode == "crowd"
 
         if not self.is_ready or self.model is None:
             return StillImageDetectionResult(
@@ -366,6 +506,14 @@ class VisionPipeline:
                 count_source="unavailable",
                 is_genuine_ai=False,
                 message=self.status_message,
+            )
+
+        if use_crowd and self._get_crowd_model() is None:
+            return StillImageDetectionResult(
+                count=0,
+                count_source="unavailable",
+                is_genuine_ai=False,
+                message=self.crowd_model_error or "Dense crowd AI model is unavailable.",
             )
 
         if not frame_bytes:
@@ -395,7 +543,7 @@ class VisionPipeline:
             frame_h, frame_w = img.shape[:2]
             annotated = img.copy()
 
-            boxes_np = self.detect_persons(img)
+            boxes_np = self.detect_crowd_heads(img) if use_crowd else self.detect_persons(img)
             out_boxes: list[dict[str, Any]] = []
             confidences: list[float] = []
 
@@ -438,7 +586,8 @@ class VisionPipeline:
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
             count = len(out_boxes)
             logger.info(
-                "Still-image CV frame=%dx%d detected_people=%d avg_conf=%.2f latency=%.1fms",
+                "Still-image CV mode=%s frame=%dx%d detected_people=%d avg_conf=%.2f latency=%.1fms",
+                mode,
                 frame_w,
                 frame_h,
                 count,
@@ -446,6 +595,7 @@ class VisionPipeline:
                 latency_ms,
             )
 
+            mode_label = "Dense Crowd AI (YOLOv8-head)" if use_crowd else "YOLOv8"
             return StillImageDetectionResult(
                 count=count,
                 count_source="ai",
@@ -456,7 +606,7 @@ class VisionPipeline:
                 frame_width=frame_w,
                 frame_height=frame_h,
                 latency_ms=latency_ms,
-                message=f"Detected {count} {'person' if count == 1 else 'people'} using YOLOv8.",
+                message=f"Detected {count} {'person' if count == 1 else 'people'} using {mode_label}.",
             )
         except Exception as exc:
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)

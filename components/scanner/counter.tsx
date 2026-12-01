@@ -12,6 +12,7 @@ export function Counter({
   wsStatus = "disconnected",
   aiMessage,
   aiError,
+  detectionMode = "standard",
   onAdjust,
 }: {
   count: number;
@@ -24,6 +25,7 @@ export function Counter({
   wsStatus?: "connecting" | "connected" | "disconnected" | "error";
   aiMessage?: string;
   aiError?: string | null;
+  detectionMode?: "standard" | "crowd";
   onAdjust: (delta: number) => void;
 }) {
   const live = state === "recording";
@@ -116,7 +118,9 @@ export function Counter({
 
       {live && isGenuineAI && !aiError && (
         <p className="mt-2 text-[11px] text-emerald-300">
-          YOLOv8 + ByteTrack actively counting people.
+          {detectionMode === "crowd"
+            ? "Dense Crowd AI (YOLOv8-head) + ByteTrack active."
+            : "YOLOv8 + ByteTrack actively counting people."}
         </p>
       )}
     </div>

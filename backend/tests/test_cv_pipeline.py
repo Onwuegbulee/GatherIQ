@@ -249,3 +249,68 @@ def test_websocket_real_frame_processing_and_manual_distinction(client, auth_hea
         assert upd["ai_unique_count"] == ai_count
         assert upd["manual_adjustment"] == 2
         assert upd["total_count"] == ai_count + 2
+
+
+def test_crowd_model_auto_unload_and_manual_unload():
+    """Dense Crowd model unloads automatically after idle timeout to save RAM."""
+    import time
+
+    pipe = VisionPipeline(crowd_idle_timeout_s=0.15)
+    assert pipe.crowd_model is None
+    assert pipe.unload_crowd_model() is False
+
+    model = pipe._get_crowd_model()
+    assert model is not None
+    assert pipe.crowd_model is not None
+
+    # Wait past idle timeout and confirm automatic unload
+    deadline = time.monotonic() + 2.0
+    while pipe.crowd_model is not None and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert pipe.crowd_model is None
+
+    # Reload and verify explicit unload works immediately
+    assert pipe._get_crowd_model() is not None
+    assert pipe.unload_crowd_model() is True
+    assert pipe.crowd_model is None
+
+
+def test_websocket_live_dense_crowd_mode_switch(client, auth_headers_a):
+    """WebSocket live session supports switching between standard and dense crowd modes."""
+    import base64
+    import ultralytics
+
+    assets_dir = os.path.join(os.path.dirname(ultralytics.__file__), "assets")
+    bus_path = os.path.join(assets_dir, "bus.jpg")
+    if not os.path.exists(bus_path):
+        return
+
+    with open(bus_path, "rb") as f:
+        b64_in = base64.b64encode(f.read()).decode("ascii")
+
+    sess_res = client.post(
+        "/api/sessions",
+        json={"service_name": "Crowd Live Service", "service_type": "Sunday Service", "attendance_date": "2026-11-16"},
+        headers=auth_headers_a,
+    )
+    assert sess_res.status_code == 201
+    session_id = sess_res.json()["id"]
+    token = auth_headers_a["Authorization"].split(" ", 1)[1]
+
+    with client.websocket_connect(f"/api/ws/session/{session_id}?token={token}") as ws:
+        conn = ws.receive_json()
+        assert conn["type"] == "connected"
+        assert conn["mode"] == "standard"
+
+        ws.send_json({"type": "set_mode", "mode": "crowd"})
+        mode_msg = ws.receive_json()
+        assert mode_msg["type"] == "mode_updated"
+        assert mode_msg["mode"] == "crowd"
+
+        ws.send_json({"type": "frame", "image": f"data:image/jpeg;base64,{b64_in}", "mode": "crowd"})
+        det = ws.receive_json()
+        assert det["type"] == "detection_result"
+        assert det["mode"] == "crowd"
+        assert det["is_genuine_ai"] is True
+        assert det["count_source"] == "ai"
+        assert "Dense Crowd AI" in det["message"]

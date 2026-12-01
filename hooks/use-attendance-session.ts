@@ -3,6 +3,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { ScannerState } from "@/lib/types";
 import { WS_BASE, api, getApiToken } from "@/lib/api";
 
+export type DetectionMode = "standard" | "crowd";
+
 export interface DetectionBox {
   x1: number;
   y1: number;
@@ -19,6 +21,7 @@ export function useAttendanceSession(sessionId?: string) {
   const [manualAdjustment, setManualAdjustment] = useState(0);
   const [activeInFrame, setActiveInFrame] = useState(0);
   const [boxes, setBoxes] = useState<DetectionBox[]>([]);
+  const [detectionMode, setDetectionModeState] = useState<DetectionMode>("standard");
   const [countSource, setCountSource] = useState<"ai" | "manual">("manual");
   const [isGenuineAI, setIsGenuineAI] = useState(false);
   const [wsStatus, setWsStatus] = useState<"connecting" | "connected" | "disconnected" | "error">("connecting");
@@ -29,6 +32,7 @@ export function useAttendanceSession(sessionId?: string) {
   const startedAt = useRef<number | null>(null);
   const accumulated = useRef(0);
   const wsRef = useRef<WebSocket | null>(null);
+  const detectionModeRef = useRef<DetectionMode>("standard");
 
   // Duration accumulation timer
   useEffect(() => {
@@ -102,6 +106,14 @@ export function useAttendanceSession(sessionId?: string) {
             setIsGenuineAI(Boolean(data.cv_ready));
             setCountSource(data.cv_ready ? "ai" : "manual");
             setAiMessage(data.cv_status || (data.cv_ready ? "AI vision engine is ready." : "AI vision engine is not connected."));
+            if (detectionModeRef.current !== "standard" && socket.readyState === WebSocket.OPEN) {
+              socket.send(JSON.stringify({ type: "set_mode", mode: detectionModeRef.current }));
+            }
+          } else if (data.type === "mode_updated") {
+            if (data.mode === "crowd" || data.mode === "standard") {
+              detectionModeRef.current = data.mode;
+              setDetectionModeState(data.mode);
+            }
           } else if (data.type === "error") {
             setWsStatus("error");
             setIsGenuineAI(false);
@@ -195,10 +207,18 @@ export function useAttendanceSession(sessionId?: string) {
     }
   }, []);
 
+  const setDetectionMode = useCallback((mode: DetectionMode) => {
+    detectionModeRef.current = mode;
+    setDetectionModeState(mode);
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: "set_mode", mode }));
+    }
+  }, []);
+
   const sendFrame = useCallback((frameBlobOrB64: Blob | string) => {
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
     if (typeof frameBlobOrB64 === "string") {
-      wsRef.current.send(JSON.stringify({ type: "frame", image: frameBlobOrB64 }));
+      wsRef.current.send(JSON.stringify({ type: "frame", image: frameBlobOrB64, mode: detectionModeRef.current }));
     } else {
       wsRef.current.send(frameBlobOrB64);
     }
@@ -211,6 +231,7 @@ export function useAttendanceSession(sessionId?: string) {
     manualAdjustment,
     activeInFrame,
     boxes,
+    detectionMode,
     elapsed,
     countSource,
     isGenuineAI,
@@ -224,6 +245,7 @@ export function useAttendanceSession(sessionId?: string) {
     complete,
     applyAICount,
     adjustCount,
+    setDetectionMode,
     sendFrame,
   };
 }

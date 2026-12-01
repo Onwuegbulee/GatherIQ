@@ -39,6 +39,8 @@ function Scanner() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [stillBusy, setStillBusy] = useState(false);
   const [stillError, setStillError] = useState<string | null>(null);
+  const stillMode = session.detectionMode;
+  const setStillMode = session.setDetectionMode;
   const [stillModal, setStillModal] = useState<{
     originalImage: string;
     annotatedImage: string;
@@ -47,6 +49,7 @@ function Scanner() {
     latencyMs: number;
     isGenuineAI: boolean;
     message: string;
+    mode: "standard" | "crowd";
   } | null>(null);
   const { state, sendFrame } = session;
   const active = state === "recording" || state === "paused";
@@ -97,11 +100,12 @@ function Scanner() {
 
   const close = () => (active ? setConfirm("leave") : (cam.stop(), router.push("/attendance/new")));
 
-  const runStillDetection = useCallback(async (dataUrl: string) => {
+  const runStillDetection = useCallback(async (dataUrl: string, modeOverride?: "standard" | "crowd") => {
+    const activeMode = modeOverride ?? stillMode;
     setStillBusy(true);
     setStillError(null);
     try {
-      const res = await api.cv.detectImage(dataUrl, draft?.id);
+      const res = await api.cv.detectImage(dataUrl, draft?.id, activeMode);
       setStillModal({
         originalImage: dataUrl,
         annotatedImage: res.annotated_image || dataUrl,
@@ -110,13 +114,14 @@ function Scanner() {
         latencyMs: res.latency_ms,
         isGenuineAI: res.is_genuine_ai,
         message: res.message,
+        mode: activeMode,
       });
     } catch (err: any) {
       setStillError(err?.message || "Could not process image. Please try again.");
     } finally {
       setStillBusy(false);
     }
-  }, [draft?.id]);
+  }, [draft?.id, stillMode]);
 
   const captureStill = useCallback(() => {
     const video = cam.videoElementRef.current;
@@ -237,6 +242,38 @@ function Scanner() {
           <StatusPill state={state} time={time} />
         </header>
 
+        {/* Live detection mode toggle */}
+        {camOn && (
+          <div className="absolute left-1/2 top-16 z-10 -translate-x-1/2 sm:top-20">
+            <div
+              className="grid grid-cols-2 gap-1 rounded-full bg-black/55 p-1 text-xs ring-1 ring-white/15 backdrop-blur-md"
+              role="group"
+              aria-label="Live camera detection mode"
+            >
+              <button
+                type="button"
+                onClick={() => setStillMode("standard")}
+                className={cn(
+                  "h-7 rounded-full px-3 font-medium transition",
+                  stillMode === "standard" ? "bg-white text-slate-950" : "text-white/80 hover:text-white"
+                )}
+              >
+                Standard
+              </button>
+              <button
+                type="button"
+                onClick={() => setStillMode("crowd")}
+                className={cn(
+                  "h-7 rounded-full px-3 font-medium transition",
+                  stillMode === "crowd" ? "bg-brand text-white" : "text-white/80 hover:text-white"
+                )}
+              >
+                Dense Crowd
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Counter */}
         {camOn && (
           <div className="absolute bottom-44 left-1/2 z-10 -translate-x-1/2 max-lg:landscape:bottom-4 max-lg:landscape:left-4 max-lg:landscape:translate-x-0">
@@ -251,6 +288,7 @@ function Scanner() {
               wsStatus={session.wsStatus}
               aiMessage={session.aiMessage}
               aiError={session.aiError}
+              detectionMode={stillMode}
               onAdjust={session.adjustCount}
             />
           </div>
@@ -295,6 +333,22 @@ function Scanner() {
                 <p className="mt-3 flex items-center justify-center gap-1.5 text-xs text-white/50"><ShieldCheck className="h-3.5 w-3.5" />Counting happens on the video stream only.</p>
                 <div className="mt-6 flex flex-col gap-2">
                   <button onClick={() => cam.start()} className="h-12 rounded-lg bg-brand font-medium active:scale-[.98]">Enable camera</button>
+                  <div className="mt-1 grid grid-cols-2 gap-1 rounded-lg bg-white/10 p-1 text-xs" role="group" aria-label="Still image detection mode">
+                    <button
+                      type="button"
+                      onClick={() => setStillMode("standard")}
+                      className={cn("h-8 rounded-md font-medium transition", stillMode === "standard" ? "bg-white text-slate-950" : "text-white/75 hover:text-white")}
+                    >
+                      Standard
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setStillMode("crowd")}
+                      className={cn("h-8 rounded-md font-medium transition", stillMode === "crowd" ? "bg-brand text-white" : "text-white/75 hover:text-white")}
+                    >
+                      Dense Crowd
+                    </button>
+                  </div>
                   <button onClick={() => fileInputRef.current?.click()} disabled={stillBusy} className="inline-flex h-12 items-center justify-center gap-2 rounded-lg bg-white/15 font-medium hover:bg-white/20 disabled:opacity-50">
                     {stillBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <ImageUp className="h-4 w-4" />}
                     {stillBusy ? "Analyzing image…" : "Upload or capture still photo"}
@@ -324,6 +378,30 @@ function Scanner() {
       <Modal dark open={!!stillModal} onClose={() => setStillModal(null)} title="Still-image AI detection">
         {stillModal && (
           <div className="space-y-4">
+            <div className="grid grid-cols-2 gap-1 rounded-lg bg-white/10 p-1 text-xs" role="group" aria-label="Switch detection mode">
+              <button
+                type="button"
+                disabled={stillBusy}
+                onClick={() => {
+                  setStillMode("standard");
+                  if (stillModal.mode !== "standard") void runStillDetection(stillModal.originalImage, "standard");
+                }}
+                className={cn("h-8 rounded-md font-medium transition disabled:opacity-50", stillModal.mode === "standard" ? "bg-white text-slate-950" : "text-white/75 hover:text-white")}
+              >
+                Standard (Clear)
+              </button>
+              <button
+                type="button"
+                disabled={stillBusy}
+                onClick={() => {
+                  setStillMode("crowd");
+                  if (stillModal.mode !== "crowd") void runStillDetection(stillModal.originalImage, "crowd");
+                }}
+                className={cn("h-8 rounded-md font-medium transition disabled:opacity-50", stillModal.mode === "crowd" ? "bg-brand text-white" : "text-white/75 hover:text-white")}
+              >
+                {stillBusy && stillMode === "crowd" ? "Re-scanning…" : "Dense Crowd"}
+              </button>
+            </div>
             {stillModal.isGenuineAI ? (
               <>
                 <div className="grid gap-3 sm:grid-cols-2">

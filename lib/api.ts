@@ -354,7 +354,7 @@ export const api = {
   },
 
   cv: {
-    detectImage: async (image: string, sessionId?: string) =>
+    detectImage: async (image: string, sessionId?: string, mode: "standard" | "crowd" = "standard") =>
       request<{
         count: number;
         count_source: "ai" | "unavailable";
@@ -371,6 +371,7 @@ export const api = {
         body: JSON.stringify({
           image,
           session_id: sessionId || null,
+          mode,
         }),
       }),
   },
