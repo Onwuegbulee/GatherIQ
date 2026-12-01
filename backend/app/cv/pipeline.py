@@ -24,6 +24,10 @@ logger = logging.getLogger("gatheriq.cv")
 
 MAX_INFERENCE_DIM = 640
 DEFAULT_CONF_THRESHOLD = 0.35
+CROWD_CONF_THRESHOLD = float(os.getenv("GATHERIQ_CROWD_CONF_THRESHOLD", "0.25"))
+CROWD_IOU_THRESHOLD = float(os.getenv("GATHERIQ_CROWD_IOU_THRESHOLD", "0.45"))
+CROWD_TILE_MIN_DIM = int(os.getenv("GATHERIQ_CROWD_TILE_MIN_DIM", "1000"))
+EXCLUSIVE_MODELS = os.getenv("GATHERIQ_EXCLUSIVE_MODELS", "true").strip().lower() not in {"0", "false", "no"}
 DEFAULT_CROWD_IDLE_TIMEOUT_S = float(os.getenv("GATHERIQ_CROWD_IDLE_TIMEOUT_S", "60"))
 MAX_IMAGE_DIMENSION = int(os.getenv("GATHERIQ_MAX_IMAGE_DIM", "8192"))
 MAX_IMAGE_PIXELS = int(os.getenv("GATHERIQ_MAX_IMAGE_PIXELS", "40000000"))
@@ -201,19 +205,51 @@ def _select_jpeg_decode_flag(frame_bytes: bytes, cv2_mod: Any, fmt: str | None, 
     return flag
 
 
-def _decode_and_resize_image(frame_bytes: bytes, cv2_mod: Any, np_mod: Any) -> Any:
-    """Validate header dimensions, decode with minimal transient RAM, and resize to <= MAX_INFERENCE_DIM."""
+def _decode_raw_image(frame_bytes: bytes, cv2_mod: Any, np_mod: Any) -> Any:
+    """Validate header dimensions and decode with JPEG DCT downscaling for oversized photos."""
     fmt, width, height = _inspect_image_header(frame_bytes)
     decode_flag = _select_jpeg_decode_flag(frame_bytes, cv2_mod, fmt, width, height)
     nparr = np_mod.frombuffer(frame_bytes, np_mod.uint8)
     img = cv2_mod.imdecode(nparr, decode_flag)
     del nparr
+    return img
+
+
+def _decode_and_resize_image(frame_bytes: bytes, cv2_mod: Any, np_mod: Any) -> Any:
+    """Validate header dimensions, decode with minimal transient RAM, and resize to <= MAX_INFERENCE_DIM."""
+    img = _decode_raw_image(frame_bytes, cv2_mod, np_mod)
     if img is None:
         return None
     resized = _resize_for_inference(img, cv2_mod)
     if resized is not img:
         del img
     return resized
+
+
+def _merge_tiled_boxes(
+    boxes: list[tuple[float, float, float, float, float]],
+    iou_thresh: float = 0.45,
+    iomin_thresh: float = 0.65,
+) -> list[tuple[float, float, float, float, float]]:
+    """Deduplicate detections across global + overlapping sequential tiles."""
+    if not boxes:
+        return []
+    kept: list[tuple[float, float, float, float, float]] = []
+    for cand in sorted(boxes, key=lambda b: b[4], reverse=True):
+        cx1, cy1, cx2, cy2, _ = cand
+        ca = max(1e-9, (cx2 - cx1) * (cy2 - cy1))
+        duplicate = False
+        for kx1, ky1, kx2, ky2, _ in kept:
+            inter = max(0.0, min(cx2, kx2) - max(cx1, kx1)) * max(0.0, min(cy2, ky2) - max(cy1, ky1))
+            if inter <= 0.0:
+                continue
+            ka = max(1e-9, (kx2 - kx1) * (ky2 - ky1))
+            if (inter / (ca + ka - inter)) >= iou_thresh or (inter / min(ca, ka)) >= iomin_thresh:
+                duplicate = True
+                break
+        if not duplicate:
+            kept.append(cand)
+    return kept
 
 
 def _reclaim_memory() -> None:
@@ -279,7 +315,7 @@ class SessionVisionTracker:
     def process_frame(self, frame_bytes: bytes) -> DetectionResult:
         t0 = time.perf_counter()
 
-        if not self.pipeline.is_ready or self.pipeline.model is None:
+        if not self.pipeline.is_ready:
             return DetectionResult(
                 total_count=self.counter.total_count,
                 ai_unique_count=self.counter.ai_unique_count,
@@ -432,12 +468,16 @@ class VisionPipeline:
         model_name: str = "yolov8n.pt",
         crowd_model_name: str = "v8n-head.pt",
         conf_threshold: float = DEFAULT_CONF_THRESHOLD,
+        crowd_conf_threshold: float = CROWD_CONF_THRESHOLD,
         crowd_idle_timeout_s: float = DEFAULT_CROWD_IDLE_TIMEOUT_S,
+        exclusive_models: bool = EXCLUSIVE_MODELS,
     ) -> None:
         self.model_name = model_name
         self.crowd_model_name = crowd_model_name
         self.conf_threshold = conf_threshold
+        self.crowd_conf_threshold = crowd_conf_threshold
         self.crowd_idle_timeout_s = max(0.0, float(crowd_idle_timeout_s))
+        self.exclusive_models = bool(exclusive_models)
         self._model_lock = threading.RLock()
         self.model: Any = None
         self.crowd_model: Any = None
@@ -482,16 +522,26 @@ class VisionPipeline:
             self.status_message = f"Failed to load vision model: {exc}"
             logger.error("VisionPipeline init error: %s", exc)
 
-    def _predict_boxes(self, model: Any, img: Any, *, classes: list[int] | None = None) -> Any:
+    def _predict_boxes(
+        self,
+        model: Any,
+        img: Any,
+        *,
+        classes: list[int] | None = None,
+        conf: float | None = None,
+        iou: float | None = None,
+    ) -> Any:
         """Run serialized inference under inference_mode and release predictor buffers immediately."""
         import torch
 
         predict_kwargs: dict[str, Any] = {
             "source": img,
-            "conf": self.conf_threshold,
+            "conf": self.conf_threshold if conf is None else conf,
             "imgsz": MAX_INFERENCE_DIM,
             "verbose": False,
         }
+        if iou is not None:
+            predict_kwargs["iou"] = iou
         if classes is not None:
             predict_kwargs["classes"] = classes
 
@@ -510,12 +560,33 @@ class VisionPipeline:
             predictor.batch = None
         return boxes_np
 
+    def _get_standard_model(self) -> Any:
+        with self._model_lock:
+            if self.model is not None:
+                if self.exclusive_models and self.crowd_model is not None:
+                    self.unload_crowd_model()
+                return self.model
+            if not self.is_ready:
+                return None
+            if self.exclusive_models and self.crowd_model is not None:
+                self.unload_crowd_model()
+            try:
+                from ultralytics import YOLO
+
+                logger.info("Reloading Standard YOLO model: %s", self.model_name)
+                self.model = YOLO(self.model_name)
+                return self.model
+            except Exception as exc:
+                logger.error("Failed to reload standard YOLO model: %s", exc)
+                return None
+
     def detect_persons(self, img: Any) -> Any:
         """Run YOLOv8 inference strictly filtered to COCO class 0 (person)."""
         with self._model_lock:
-            if not self.is_ready or self.model is None:
+            model = self._get_standard_model()
+            if model is None:
                 return None
-            return self._predict_boxes(self.model, img, classes=[0])
+            return self._predict_boxes(model, img, classes=[0])
 
     def create_session_tracker(
         self,
@@ -567,8 +638,8 @@ class VisionPipeline:
             if self.crowd_model is None:
                 return False
             self.crowd_model = None
-            gc.collect()
-            logger.info("Unloaded Dense Crowd YOLO head model after idle timeout to free RAM.")
+            _reclaim_memory()
+            logger.info("Unloaded Dense Crowd YOLO head model to free RAM.")
             return True
 
     def _get_crowd_model(self) -> Any:
@@ -593,6 +664,11 @@ class VisionPipeline:
                     logger.warning(self.crowd_model_error)
                     return None
 
+                if self.exclusive_models and self.model is not None:
+                    self.model = None
+                    _reclaim_memory()
+                    logger.info("Unloaded Standard YOLO model before loading Dense Crowd model (exclusive RAM mode).")
+
                 logger.info("Loading Dense Crowd YOLO head model: %s", resolved)
                 self.crowd_model = YOLO(str(resolved))
                 self.crowd_model_error = None
@@ -611,10 +687,71 @@ class VisionPipeline:
             if model is None:
                 return None
             self._crowd_last_used = time.monotonic()
-            boxes_np = self._predict_boxes(model, img)
+            boxes_np = self._predict_boxes(
+                model,
+                img,
+                conf=self.crowd_conf_threshold,
+                iou=CROWD_IOU_THRESHOLD,
+            )
             self._crowd_last_used = time.monotonic()
             self._schedule_crowd_unload()
             return boxes_np
+
+    def _detect_crowd_heads_tiled(self, raw_img: Any, cv2_mod: Any) -> list[tuple[float, float, float, float, float]]:
+        """
+        Run sequential global + 2x2 overlapping tiles with one loaded head model for
+        high-resolution photographs so distant small heads are recovered without concurrent RAM spikes.
+        """
+        h, w = raw_img.shape[:2]
+        collected: list[tuple[float, float, float, float, float]] = []
+
+        def _run_crop(crop_img: Any) -> list[tuple[float, float, float, float, float]]:
+            resized = _resize_for_inference(crop_img, cv2_mod)
+            ch, cw = resized.shape[:2]
+            b_np = self.detect_crowd_heads(resized)
+            if resized is not crop_img:
+                del resized
+            out: list[tuple[float, float, float, float, float]] = []
+            if b_np is not None and len(b_np) > 0:
+                for i in range(len(b_np)):
+                    x1, y1, x2, y2 = b_np.xyxy[i]
+                    out.append((
+                        max(0.0, min(1.0, float(x1) / cw)),
+                        max(0.0, min(1.0, float(y1) / ch)),
+                        max(0.0, min(1.0, float(x2) / cw)),
+                        max(0.0, min(1.0, float(y2) / ch)),
+                        float(b_np.conf[i]),
+                    ))
+            return out
+
+        collected.extend(_run_crop(raw_img))
+
+        half = 0.625  # 2x2 grid with 25% overlap across interior seams
+        for ry1, ry2 in ((0.0, half), (1.0 - half, 1.0)):
+            for rx1, rx2 in ((0.0, half), (1.0 - half, 1.0)):
+                px1, py1 = int(round(rx1 * w)), int(round(ry1 * h))
+                px2, py2 = int(round(rx2 * w)), int(round(ry2 * h))
+                tile = raw_img[py1:py2, px1:px2]
+                th, tw = tile.shape[:2]
+                for tx1, ty1, tx2, ty2, score in _run_crop(tile):
+                    # Discard thin clipped slivers flush against internal tile seams
+                    if (
+                        (rx1 > 0.0 and tx1 < 0.015 and (tx2 - tx1) < 0.06)
+                        or (rx2 < 1.0 and tx2 > 0.985 and (tx2 - tx1) < 0.06)
+                        or (ry1 > 0.0 and ty1 < 0.015 and (ty2 - ty1) < 0.06)
+                        or (ry2 < 1.0 and ty2 > 0.985 and (ty2 - ty1) < 0.06)
+                    ):
+                        continue
+                    collected.append((
+                        max(0.0, min(1.0, (px1 + tx1 * tw) / w)),
+                        max(0.0, min(1.0, (py1 + ty1 * th) / h)),
+                        max(0.0, min(1.0, (px1 + tx2 * tw) / w)),
+                        max(0.0, min(1.0, (py1 + ty2 * th) / h)),
+                        score,
+                    ))
+                del tile
+
+        return _merge_tiled_boxes(collected, iou_thresh=CROWD_IOU_THRESHOLD, iomin_thresh=0.65)
 
     def detect_still_image(self, frame_bytes: bytes, mode: str = "standard") -> StillImageDetectionResult:
         """
@@ -625,7 +762,7 @@ class VisionPipeline:
         t0 = time.perf_counter()
         use_crowd = mode == "crowd"
 
-        if not self.is_ready or self.model is None:
+        if not self.is_ready:
             return StillImageDetectionResult(
                 count=0,
                 count_source="unavailable",
@@ -654,9 +791,9 @@ class VisionPipeline:
             import cv2
             import numpy as np
 
-            img = _decode_and_resize_image(frame_bytes, cv2, np)
+            raw_img = _decode_raw_image(frame_bytes, cv2, np)
             del frame_bytes
-            if img is None:
+            if raw_img is None:
                 return StillImageDetectionResult(
                     count=0,
                     count_source="unavailable",
@@ -664,48 +801,69 @@ class VisionPipeline:
                     message="Invalid or corrupted image file.",
                 )
 
-            frame_h, frame_w = img.shape[:2]
+            use_tiled_crowd = use_crowd and CROWD_TILE_MIN_DIM > 0 and max(raw_img.shape[:2]) >= CROWD_TILE_MIN_DIM
+            norm_detections: list[tuple[float, float, float, float, float]] = []
 
-            boxes_np = self.detect_crowd_heads(img) if use_crowd else self.detect_persons(img)
+            if use_tiled_crowd:
+                norm_detections = self._detect_crowd_heads_tiled(raw_img, cv2)
+                img = _resize_for_inference(raw_img, cv2)
+                if img is not raw_img:
+                    del raw_img
+                frame_h, frame_w = img.shape[:2]
+            else:
+                img = _resize_for_inference(raw_img, cv2)
+                if img is not raw_img:
+                    del raw_img
+                frame_h, frame_w = img.shape[:2]
+                boxes_np = self.detect_crowd_heads(img) if use_crowd else self.detect_persons(img)
+                if boxes_np is not None and len(boxes_np) > 0:
+                    for i in range(len(boxes_np)):
+                        xyxy = boxes_np.xyxy[i]
+                        score = float(boxes_np.conf[i])
+                        norm_detections.append((
+                            max(0.0, min(1.0, float(xyxy[0]) / frame_w)),
+                            max(0.0, min(1.0, float(xyxy[1]) / frame_h)),
+                            max(0.0, min(1.0, float(xyxy[2]) / frame_w)),
+                            max(0.0, min(1.0, float(xyxy[3]) / frame_h)),
+                            score,
+                        ))
+                del boxes_np
+
             annotated = img
             out_boxes: list[dict[str, Any]] = []
             confidences: list[float] = []
 
-            if boxes_np is not None and len(boxes_np) > 0:
-                for i in range(len(boxes_np)):
-                    xyxy = boxes_np.xyxy[i]
-                    score = float(boxes_np.conf[i])
-                    x1, y1, x2, y2 = float(xyxy[0]), float(xyxy[1]), float(xyxy[2]), float(xyxy[3])
-                    confidences.append(score)
-                    out_boxes.append({
-                        "x1": round(max(0.0, min(1.0, x1 / frame_w)), 4),
-                        "y1": round(max(0.0, min(1.0, y1 / frame_h)), 4),
-                        "x2": round(max(0.0, min(1.0, x2 / frame_w)), 4),
-                        "y2": round(max(0.0, min(1.0, y2 / frame_h)), 4),
-                        "confidence": round(score, 2),
-                    })
+            for nx1, ny1, nx2, ny2, score in norm_detections:
+                confidences.append(score)
+                out_boxes.append({
+                    "x1": round(nx1, 4),
+                    "y1": round(ny1, 4),
+                    "x2": round(nx2, 4),
+                    "y2": round(ny2, 4),
+                    "confidence": round(score, 2),
+                })
 
-                    px1, py1 = max(0, int(round(x1))), max(0, int(round(y1)))
-                    px2, py2 = min(frame_w - 1, int(round(x2))), min(frame_h - 1, int(round(y2)))
-                    cv2.rectangle(annotated, (px1, py1), (px2, py2), (74, 163, 22), 2)
-                    label = f"Person {int(round(score * 100))}%"
-                    cv2.putText(
-                        annotated,
-                        label,
-                        (px1, max(16, py1 - 6)),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.5,
-                        (74, 163, 22),
-                        2,
-                        cv2.LINE_AA,
-                    )
+                px1, py1 = max(0, int(round(nx1 * frame_w))), max(0, int(round(ny1 * frame_h)))
+                px2, py2 = min(frame_w - 1, int(round(nx2 * frame_w))), min(frame_h - 1, int(round(ny2 * frame_h)))
+                cv2.rectangle(annotated, (px1, py1), (px2, py2), (74, 163, 22), 2)
+                label = f"Person {int(round(score * 100))}%"
+                cv2.putText(
+                    annotated,
+                    label,
+                    (px1, max(16, py1 - 6)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.5,
+                    (74, 163, 22),
+                    2,
+                    cv2.LINE_AA,
+                )
 
             ok, jpg_buf = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
             if not ok:
                 raise RuntimeError("Failed to encode annotated JPEG image.")
             b64_out = base64.b64encode(jpg_buf.tobytes()).decode("ascii")
             annotated_uri = f"data:image/jpeg;base64,{b64_out}"
-            del jpg_buf, annotated, img, boxes_np, b64_out
+            del jpg_buf, annotated, img, norm_detections, b64_out
             _reclaim_memory()
             rss_mb = get_process_rss_mb()
             memory_pressure = rss_mb >= MEMORY_PAUSE_THRESHOLD_MB if rss_mb > 0 else False

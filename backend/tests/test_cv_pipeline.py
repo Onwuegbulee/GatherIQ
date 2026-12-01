@@ -445,3 +445,56 @@ def test_batch_sequential_accumulation_and_single_record_confirm(client, auth_he
     assert matching[0]["total_count"] == cumulative
     assert matching[0]["status"] == "Confirmed"
     assert matching[0]["count_source"] == "ai"
+
+
+def test_exclusive_model_switching_never_keeps_both_loaded():
+    """Verify Standard <-> Dense Crowd switches sequentially without holding both models in RAM."""
+    pipe = VisionPipeline(crowd_idle_timeout_s=0.0, exclusive_models=True)
+    assert pipe.model is not None
+    assert pipe.crowd_model is None
+
+    frame_bytes = _encode_blank_jpeg(800, 600)
+    res_crowd = pipe.detect_still_image(frame_bytes, mode="crowd")
+    assert res_crowd.is_genuine_ai is True
+    assert pipe.crowd_model is not None
+    assert pipe.model is None  # Standard unloaded while crowd is active
+
+    res_std = pipe.detect_still_image(frame_bytes, mode="standard")
+    assert res_std.is_genuine_ai is True
+    assert pipe.model is not None
+    assert pipe.crowd_model is None  # Crowd unloaded when returning to standard
+
+
+def test_dense_crowd_adaptive_tiling_and_deduplication():
+    """Verify high-res (>=1000px) Dense Crowd detection runs sequential tiling and deduplicates overlaps."""
+    import cv2
+    from app.cv.pipeline import _merge_tiled_boxes
+
+    # Unit check on cross-tile NMS/IoMin merge
+    merged = _merge_tiled_boxes([
+        (0.10, 0.10, 0.20, 0.20, 0.90),
+        (0.105, 0.105, 0.205, 0.205, 0.70),  # duplicate across tile overlap
+        (0.50, 0.50, 0.60, 0.60, 0.85),      # distinct second head
+    ])
+    assert len(merged) == 2
+
+    # Integration check on distant small-person scene if scratch/reference asset or bus.jpg exists
+    import ultralytics
+
+    assets_dir = os.path.join(os.path.dirname(ultralytics.__file__), "assets")
+    zidane_path = os.path.join(assets_dir, "zidane.jpg")
+    if not os.path.exists(zidane_path):
+        return
+    z_img = cv2.imread(zidane_path)
+    assert z_img is not None
+    # Embed small 160x90 group in center of 1280x720 frame to verify tiled small-head recovery
+    canvas = np.full((720, 1280, 3), (210, 210, 215), dtype=np.uint8)
+    patch = cv2.resize(z_img, (160, 90), interpolation=cv2.INTER_AREA)
+    canvas[315:405, 560:720] = patch
+    ok, buf = cv2.imencode(".jpg", canvas)
+    assert ok
+
+    res = vision_pipeline.detect_still_image(buf.tobytes(), mode="crowd")
+    assert res.is_genuine_ai is True
+    assert res.count == 2  # Recover both small distant heads without duplicate tile counts
+    assert max(res.frame_width, res.frame_height) <= 640
