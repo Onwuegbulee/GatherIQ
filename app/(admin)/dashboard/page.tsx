@@ -1,7 +1,7 @@
 "use client";
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { AlertCircle, BarChart3, CalendarCheck, Crown, Lightbulb, Plus, RefreshCw, TrendingUp, Users, UsersRound } from "lucide-react";
+import { AlertCircle, BarChart3, CalendarCheck, CheckCircle2, Crown, Lightbulb, Plus, RefreshCw, TrendingUp, Users, UsersRound, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -39,12 +39,30 @@ export default function DashboardPage() {
   const [range, setRange] = useState(8);
   const [tab, setTab] = useState<"All" | "Confirmed" | "Pending">("All");
   const [insight, setInsight] = useState(0);
+  const [savedNotice, setSavedNotice] = useState<{ id: string; count: number; serviceName: string } | null>(null);
 
   useEffect(() => {
     const h = new Date().getHours();
     setGreeting(h < 12 ? "Good morning" : h < 17 ? "Good afternoon" : "Good evening");
     setToday(new Intl.DateTimeFormat("en-GB", { weekday: "long", day: "numeric", month: "long", year: "numeric" }).format(new Date()));
   }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const savedId = params.get("saved");
+    const countRaw = params.get("count");
+    if (savedId && countRaw !== null) {
+      const parsedCount = Number(countRaw);
+      setSavedNotice({
+        id: savedId,
+        count: Number.isFinite(parsedCount) ? parsedCount : 0,
+        serviceName: params.get("service") || "Attendance Session",
+      });
+      refreshData().catch(() => undefined);
+      window.history.replaceState(null, "", "/dashboard");
+    }
+  }, [refreshData]);
 
   const todays = records.filter((r) => r.date === todayISO());
   const latest = todays[0] ?? records[0];
@@ -91,6 +109,37 @@ export default function DashboardPage() {
         description={`Here's an overview of your church attendance.${today ? ` ${today}.` : ""}`}
         actions={<Button onClick={ui.openNewAttendance}><Plus className="h-4 w-4" />New Attendance</Button>}
       />
+
+      {savedNotice && (
+        <div
+          role="status"
+          className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900"
+        >
+          <div className="flex items-center gap-2.5">
+            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+            <span>
+              <strong>Attendance saved:</strong> {savedNotice.count.toLocaleString()} people recorded for{" "}
+              <span className="font-medium">{savedNotice.serviceName}</span>.
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <Link
+              href={`/attendance/${savedNotice.id}`}
+              className="rounded-lg border border-emerald-300 bg-white px-2.5 py-1 text-xs font-medium text-emerald-800 hover:bg-emerald-100"
+            >
+              View Record
+            </Link>
+            <button
+              type="button"
+              onClick={() => setSavedNotice(null)}
+              aria-label="Dismiss confirmation"
+              className="rounded-md p-1 text-emerald-700 hover:bg-emerald-100"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {dataError && (
         <div className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">

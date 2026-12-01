@@ -498,3 +498,37 @@ def test_dense_crowd_adaptive_tiling_and_deduplication():
     assert res.is_genuine_ai is True
     assert res.count == 2  # Recover both small distant heads without duplicate tile counts
     assert max(res.frame_width, res.frame_height) <= 640
+
+
+def test_dense_crowd_occlusion_fusion_and_deduplication():
+    """
+    Verify _fuse_head_and_yunet_boxes deduplicates same-head overlap while keeping
+    distinct overlapping rear heads, and verify partial/overlapping crowd detection + cleanup.
+    """
+    from app.cv.pipeline import _fuse_head_and_yunet_boxes
+
+    # Overlapping foreground head (0.15..0.27, 0.38..0.71) + rear head behind/above (0.08..0.20, 0.16..0.45)
+    head_boxes = [
+        (0.1469, 0.3750, 0.2656, 0.7143, 0.88),
+    ]
+    yunet_boxes = [
+        (0.1550, 0.4000, 0.2550, 0.6500, 0.92),  # duplicate on same foreground head
+        (0.0813, 0.1607, 0.2000, 0.4536, 0.78),  # distinct overlapping rear head
+    ]
+    fused = _fuse_head_and_yunet_boxes(head_boxes, yunet_boxes)
+    assert len(fused) == 2
+
+    # Hands/sleeves/blank negative frame returns 0 detections in crowd mode
+    import cv2
+
+    blank_jpeg = _encode_blank_jpeg(640, 400)
+    neg_res = vision_pipeline.detect_still_image(blank_jpeg, mode="crowd")
+    assert neg_res.is_genuine_ai is True
+    assert neg_res.count == 0
+
+    # Verify switching back to standard cleanly unloads both crowd_model and _yunet_detector
+    std_res = vision_pipeline.detect_still_image(blank_jpeg, mode="standard")
+    assert std_res.is_genuine_ai is True
+    assert vision_pipeline.crowd_model is None
+    assert vision_pipeline._yunet_detector is None
+

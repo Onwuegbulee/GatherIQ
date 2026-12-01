@@ -27,6 +27,8 @@ DEFAULT_CONF_THRESHOLD = 0.35
 CROWD_CONF_THRESHOLD = float(os.getenv("GATHERIQ_CROWD_CONF_THRESHOLD", "0.25"))
 CROWD_IOU_THRESHOLD = float(os.getenv("GATHERIQ_CROWD_IOU_THRESHOLD", "0.45"))
 CROWD_TILE_MIN_DIM = int(os.getenv("GATHERIQ_CROWD_TILE_MIN_DIM", "1000"))
+YUNET_MODEL_NAME = os.getenv("GATHERIQ_YUNET_MODEL", "face_detection_yunet_2023mar.onnx")
+YUNET_CONF_THRESHOLD = float(os.getenv("GATHERIQ_YUNET_CONF_THRESHOLD", "0.61"))
 EXCLUSIVE_MODELS = os.getenv("GATHERIQ_EXCLUSIVE_MODELS", "true").strip().lower() not in {"0", "false", "no"}
 DEFAULT_CROWD_IDLE_TIMEOUT_S = float(os.getenv("GATHERIQ_CROWD_IDLE_TIMEOUT_S", "60"))
 MAX_IMAGE_DIMENSION = int(os.getenv("GATHERIQ_MAX_IMAGE_DIM", "8192"))
@@ -249,6 +251,45 @@ def _merge_tiled_boxes(
                 break
         if not duplicate:
             kept.append(cand)
+    return kept
+
+
+def _fuse_head_and_yunet_boxes(
+    head_boxes: list[tuple[float, float, float, float, float]],
+    yunet_boxes: list[tuple[float, float, float, float, float]],
+    iou_thresh: float = 0.30,
+    iomin_thresh: float = 0.45,
+) -> list[tuple[float, float, float, float, float]]:
+    """
+    Merge primary head detections with partial/overlapping face detections without
+    duplicating the same head while preserving distinct overlapping rear heads.
+    """
+    kept = list(head_boxes)
+    if not yunet_boxes:
+        return kept
+
+    deduped_yunet = _merge_tiled_boxes(yunet_boxes, iou_thresh=0.35, iomin_thresh=0.55)
+    for yx1, yy1, yx2, yy2, yconf in deduped_yunet:
+        ya = max(1e-9, (yx2 - yx1) * (yy2 - yy1))
+        ycx, ycy = (yx1 + yx2) * 0.5, (yy1 + yy2) * 0.5
+        duplicate = False
+        for hx1, hy1, hx2, hy2, _ in kept:
+            inter = max(0.0, min(yx2, hx2) - max(yx1, hx1)) * max(0.0, min(yy2, hy2) - max(yy1, hy1))
+            if inter <= 0.0:
+                continue
+            ha = max(1e-9, (hx2 - hx1) * (hy2 - hy1))
+            iou = inter / max(1e-9, ya + ha - inter)
+            iomin = inter / min(ya, ha)
+            hcx, hcy = (hx1 + hx2) * 0.5, (hy1 + hy2) * 0.5
+            center_in = (
+                (hx1 <= ycx <= hx2 and hy1 <= ycy <= hy2)
+                or (yx1 <= hcx <= yx2 and yy1 <= hcy <= yy2)
+            )
+            if iou >= iou_thresh or (center_in and iomin >= iomin_thresh):
+                duplicate = True
+                break
+        if not duplicate:
+            kept.append((yx1, yy1, yx2, yy2, yconf))
     return kept
 
 
@@ -481,6 +522,7 @@ class VisionPipeline:
         self._model_lock = threading.RLock()
         self.model: Any = None
         self.crowd_model: Any = None
+        self._yunet_detector: Any = None
         self.crowd_model_error: str | None = None
         self._crowd_last_used: float = 0.0
         self._crowd_unload_timer: threading.Timer | None = None
@@ -635,12 +677,77 @@ class VisionPipeline:
             if self._crowd_unload_timer is not None:
                 self._crowd_unload_timer.cancel()
                 self._crowd_unload_timer = None
-            if self.crowd_model is None:
+            if self.crowd_model is None and self._yunet_detector is None:
                 return False
             self.crowd_model = None
+            self._yunet_detector = None
             _reclaim_memory()
             logger.info("Unloaded Dense Crowd YOLO head model to free RAM.")
             return True
+
+    def _get_yunet_detector(self, cv2_mod: Any) -> Any:
+        """Lazily load the 227KB MIT-licensed OpenCV YuNet detector for partial/overlapping heads."""
+        with self._model_lock:
+            if self._yunet_detector is not None:
+                return self._yunet_detector
+            face_det_cls = getattr(cv2_mod, "FaceDetectorYN", None)
+            if face_det_cls is None:
+                return None
+            backend_root = Path(__file__).resolve().parents[2]
+            candidates = [
+                Path(YUNET_MODEL_NAME),
+                backend_root / YUNET_MODEL_NAME,
+            ]
+            resolved = next((p for p in candidates if p.is_file()), None)
+            if resolved is None:
+                return None
+            try:
+                self._yunet_detector = face_det_cls.create(
+                    str(resolved),
+                    "",
+                    (320, 320),
+                    YUNET_CONF_THRESHOLD,
+                    0.30,
+                    500,
+                )
+                return self._yunet_detector
+            except Exception as exc:
+                logger.warning("Optional YuNet partial-head supplement unavailable: %s", exc)
+                self._yunet_detector = None
+                return None
+
+    def _detect_crowd_yunet_norm(self, img: Any, cv2_mod: Any) -> list[tuple[float, float, float, float, float]]:
+        """Detect partial upper heads and occluded overlapping faces cleanly in normalized coordinates."""
+        with self._model_lock:
+            det = self._get_yunet_detector(cv2_mod)
+            if det is None:
+                return []
+            resized = _resize_for_inference(img, cv2_mod)
+            rh, rw = resized.shape[:2]
+            if rw < 16 or rh < 16:
+                if resized is not img:
+                    del resized
+                return []
+            try:
+                det.setInputSize((rw, rh))
+                _, faces = det.detect(resized)
+            finally:
+                if resized is not img:
+                    del resized
+            out: list[tuple[float, float, float, float, float]] = []
+            if faces is not None:
+                for row in faces:
+                    x, y, bw, bh = row[:4]
+                    if bw <= 2 or bh <= 2:
+                        continue
+                    out.append((
+                        max(0.0, min(1.0, float(x) / rw)),
+                        max(0.0, min(1.0, float(y - 0.15 * bh) / rh)),
+                        max(0.0, min(1.0, float(x + bw) / rw)),
+                        max(0.0, min(1.0, float(y + bh) / rh)),
+                        float(row[-1]),
+                    ))
+            return out
 
     def _get_crowd_model(self) -> Any:
         with self._model_lock:
@@ -810,6 +917,8 @@ class VisionPipeline:
                 if img is not raw_img:
                     del raw_img
                 frame_h, frame_w = img.shape[:2]
+                yunet_norm = self._detect_crowd_yunet_norm(img, cv2)
+                norm_detections = _fuse_head_and_yunet_boxes(norm_detections, yunet_norm)
             else:
                 img = _resize_for_inference(raw_img, cv2)
                 if img is not raw_img:
@@ -828,6 +937,9 @@ class VisionPipeline:
                             score,
                         ))
                 del boxes_np
+                if use_crowd:
+                    yunet_norm = self._detect_crowd_yunet_norm(img, cv2)
+                    norm_detections = _fuse_head_and_yunet_boxes(norm_detections, yunet_norm)
 
             annotated = img
             out_boxes: list[dict[str, Any]] = []

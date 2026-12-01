@@ -1,6 +1,7 @@
 "use client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -35,7 +36,7 @@ import {
   validateBatchFiles,
 } from "@/lib/batch-attendance";
 import { cn } from "@/lib/utils";
-import type { SessionDraft } from "@/lib/types";
+import type { AttendanceRecord, SessionDraft } from "@/lib/types";
 
 type BatchRunPhase = "idle" | "running" | "paused_memory" | "paused_user" | "done";
 
@@ -46,6 +47,7 @@ interface BatchUploadModalProps {
   initialMode: DetectionMode;
   onModeChange: (mode: DetectionMode) => void;
   elapsedSeconds: number;
+  onSaved?: (record: AttendanceRecord) => void;
 }
 
 export function BatchUploadModal({
@@ -55,8 +57,10 @@ export function BatchUploadModal({
   initialMode,
   onModeChange,
   elapsedSeconds,
+  onSaved,
 }: BatchUploadModalProps) {
-  const { saveRecord, setResult, setDraft } = useApp();
+  const { saveRecord, setResult, setDraft, refreshData } = useApp();
+  const router = useRouter();
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const itemsRef = useRef<BatchImageItem[]>([]);
@@ -369,10 +373,19 @@ export function BatchUploadModal({
           summary.completedCount === 1 ? "photograph" : "photographs"
         } using ${modeLabel}.`,
       });
+      await refreshData().catch(() => undefined);
       setSavedRecordId(rec.id);
       setSavedCount(total);
+      onSaved?.(rec);
       setResult(null);
       setDraft(null);
+      onClose();
+      const params = new URLSearchParams({
+        saved: rec.id,
+        count: String(total),
+        service: rec.serviceName,
+      });
+      router.replace(`/dashboard?${params.toString()}`);
     } catch (err: any) {
       setSaveError(
         err?.message ||

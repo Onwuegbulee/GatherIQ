@@ -13,13 +13,32 @@ import { useCamera } from "@/hooks/use-camera";
 import { useAttendanceSession } from "@/hooks/use-attendance-session";
 import { useWakeLock } from "@/hooks/use-wake-lock";
 import { api } from "@/lib/api";
+import type { AttendanceRecord } from "@/lib/types";
 import { cn, formatDuration } from "@/lib/utils";
 
 export default function LivePage() {
   const { ready, authed, draft } = useApp();
   const router = useRouter();
+  const [savedRecord, setSavedRecord] = useState<AttendanceRecord | null>(null);
   useEffect(() => { if (ready && !authed) router.replace("/login"); }, [ready, authed, router]);
   if (!ready || !authed) return <div className="grid h-full place-items-center text-sm text-white/60">Loading…</div>;
+  if (savedRecord) {
+    return (
+      <div className="grid h-full place-items-center px-6 text-center">
+        <div className="max-w-md space-y-3">
+          <Loader2 className="mx-auto h-10 w-10 animate-spin text-emerald-400" />
+          <p className="text-3xl font-bold tabular-nums text-white">{savedRecord.attendance.toLocaleString()}</p>
+          <h1 className="text-xl font-semibold text-white">Attendance Saved</h1>
+          <p className="text-sm text-white/70">
+            Confirmed attendance for {savedRecord.serviceName}. Redirecting to your Church Admin dashboard…
+          </p>
+          <Link href="/dashboard" className="mt-4 inline-flex h-11 items-center rounded-lg bg-brand px-5 text-sm font-medium text-white">
+            Go to Dashboard
+          </Link>
+        </div>
+      </div>
+    );
+  }
   if (!draft)
     return (
       <div className="grid h-full place-items-center px-6 text-center">
@@ -28,10 +47,10 @@ export default function LivePage() {
           <Link href="/attendance/new" className="mt-6 inline-flex h-12 items-center rounded-lg bg-brand px-6 font-medium">Start New Attendance</Link></div>
       </div>
     );
-  return <Scanner />;
+  return <Scanner onBatchSaved={setSavedRecord} />;
 }
 
-function Scanner() {
+function Scanner({ onBatchSaved }: { onBatchSaved?: (record: AttendanceRecord) => void }) {
   const { draft, settings, setResult } = useApp();
   const router = useRouter();
   const cam = useCamera({ facing: settings.facingMode, quality: settings.videoQuality, deviceId: settings.preferredCamera });
@@ -483,6 +502,10 @@ function Scanner() {
         initialMode={stillMode}
         onModeChange={setStillMode}
         elapsedSeconds={session.elapsed}
+        onSaved={(rec) => {
+          cam.stop();
+          onBatchSaved?.(rec);
+        }}
       />
 
       <Modal dark open={confirm === "end"} onClose={() => setConfirm(null)} title="End attendance?">
