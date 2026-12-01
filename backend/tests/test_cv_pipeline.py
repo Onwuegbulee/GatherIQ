@@ -355,3 +355,93 @@ def test_concurrent_standard_and_unload_locking():
 
     assert r1.is_genuine_ai is True and r1.count == 0
     assert r2.is_genuine_ai is True and r2.count == 0
+
+
+def test_cv_status_reclaim_and_dimension_guard(client, auth_headers_a):
+    """Verify /api/cv/status, /api/cv/reclaim, and header dimension bomb rejection."""
+    import base64
+    import io
+    from PIL import Image
+
+    st_res = client.get("/api/cv/status", headers=auth_headers_a)
+    assert st_res.status_code == 200
+    st = st_res.json()
+    assert st["is_ready"] is True
+    assert st["max_batch_images"] >= 1
+    assert st["memory_threshold_mb"] > 0
+    assert st["rss_mb"] > 0
+
+    rec_res = client.post("/api/cv/reclaim", json={"unload_crowd": True}, headers=auth_headers_a)
+    assert rec_res.status_code == 200
+    assert rec_res.json()["crowd_model_loaded"] is False
+
+    # Construct a compressed 9000x9000 PNG (> MAX_IMAGE_DIMENSION=8192) to verify header rejection
+    img = Image.new("RGB", (9000, 9000), color=(0, 0, 0))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", compress_level=9)
+    raw_png = buf.getvalue()
+    assert len(raw_png) < 5 * 1024 * 1024  # Fits under 5 MB byte cap, triggers dimension guard
+
+    b64_png = base64.b64encode(raw_png).decode("ascii")
+    det_res = client.post(
+        "/api/cv/detect-image",
+        json={"image": f"data:image/png;base64,{b64_png}", "mode": "standard"},
+        headers=auth_headers_a,
+    )
+    assert det_res.status_code == 200
+    data = det_res.json()
+    assert data["is_genuine_ai"] is False
+    assert data["count_source"] == "unavailable"
+    assert "exceed maximum allowed size" in data["message"].lower()
+
+
+def test_batch_sequential_accumulation_and_single_record_confirm(client, auth_headers_a):
+    """Simulate a sequential batch with a failed image, ensure no early save, and confirm one record."""
+    import base64
+    import ultralytics
+
+    assets_dir = os.path.join(os.path.dirname(ultralytics.__file__), "assets")
+    bus_path = os.path.join(assets_dir, "bus.jpg")
+    if not os.path.exists(bus_path):
+        return
+
+    with open(bus_path, "rb") as f:
+        b64_valid = base64.b64encode(f.read()).decode("ascii")
+    b64_bad = base64.b64encode(b"corrupt_image_bytes").decode("ascii")
+
+    sess_res = client.post(
+        "/api/sessions",
+        json={"service_name": "Batch Service", "service_type": "Sunday Service", "attendance_date": "2026-11-22"},
+        headers=auth_headers_a,
+    )
+    assert sess_res.status_code == 201
+    session_id = sess_res.json()["id"]
+
+    # Process image 1, failed image 2, and image 3 without passing session_id
+    r1 = client.post("/api/cv/detect-image", json={"image": f"data:image/jpeg;base64,{b64_valid}", "mode": "standard"}, headers=auth_headers_a).json()
+    r2 = client.post("/api/cv/detect-image", json={"image": f"data:image/jpeg;base64,{b64_bad}", "mode": "standard"}, headers=auth_headers_a).json()
+    r3 = client.post("/api/cv/detect-image", json={"image": f"data:image/jpeg;base64,{b64_valid}", "mode": "standard"}, headers=auth_headers_a).json()
+
+    assert r1["is_genuine_ai"] is True and r1["count"] >= 1 and r1["rss_mb"] > 0
+    assert r2["is_genuine_ai"] is False and r2["count"] == 0
+    assert r3["is_genuine_ai"] is True and r3["count"] == r1["count"]
+
+    # Session must still have total_count=0 and status='ready' before explicit Confirm & Save
+    mid_sess = client.get(f"/api/sessions/{session_id}", headers=auth_headers_a).json()
+    assert mid_sess["total_count"] == 0
+    assert mid_sess["status"] == "ready"
+
+    cumulative = r1["count"] + r3["count"]
+    assert client.post(f"/api/sessions/{session_id}/start", headers=auth_headers_a).status_code == 200
+    assert client.post(f"/api/sessions/{session_id}/count", json={"total_count": cumulative, "count_source": "ai"}, headers=auth_headers_a).status_code == 200
+    assert client.post(f"/api/sessions/{session_id}/end", headers=auth_headers_a).status_code == 200
+    assert client.post(f"/api/sessions/{session_id}/confirm", headers=auth_headers_a).status_code == 200
+    # Repeated confirm stays idempotent and keeps only one session record
+    assert client.post(f"/api/sessions/{session_id}/confirm", headers=auth_headers_a).status_code == 200
+
+    all_sessions = client.get("/api/sessions", headers=auth_headers_a).json()
+    matching = [s for s in all_sessions if s["id"] == session_id]
+    assert len(matching) == 1
+    assert matching[0]["total_count"] == cumulative
+    assert matching[0]["status"] == "Confirmed"
+    assert matching[0]["count_source"] == "ai"

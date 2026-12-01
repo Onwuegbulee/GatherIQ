@@ -2,11 +2,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { Camera, CameraOff, ImageUp, Loader2, Pause, Play, RefreshCw, RotateCcw, ScanLine, Square, X, ShieldCheck } from "lucide-react";
+import { Camera, CameraOff, Images, ImageUp, Loader2, Pause, Play, RefreshCw, RotateCcw, ScanLine, Square, X, ShieldCheck } from "lucide-react";
 import { Brand } from "@/components/brand";
 import { Modal } from "@/components/ui/modal";
 import { Counter } from "@/components/scanner/counter";
 import { RoundButton, StatusPill } from "@/components/scanner/controls";
+import { BatchUploadModal } from "@/components/scanner/batch-upload-modal";
 import { useApp } from "@/context/app-context";
 import { useCamera } from "@/hooks/use-camera";
 import { useAttendanceSession } from "@/hooks/use-attendance-session";
@@ -39,6 +40,7 @@ function Scanner() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [stillBusy, setStillBusy] = useState(false);
   const [stillError, setStillError] = useState<string | null>(null);
+  const [batchOpen, setBatchOpen] = useState(false);
   const stillMode = session.detectionMode;
   const setStillMode = session.setDetectionMode;
   const [stillModal, setStillModal] = useState<{
@@ -244,7 +246,7 @@ function Scanner() {
 
         {/* Live detection mode toggle */}
         {camOn && (
-          <div className="absolute left-1/2 top-16 z-10 -translate-x-1/2 sm:top-20">
+          <div className="absolute left-1/2 top-16 z-10 flex -translate-x-1/2 items-center gap-2 sm:top-20">
             <div
               className="grid grid-cols-2 gap-1 rounded-full bg-black/55 p-1 text-xs ring-1 ring-white/15 backdrop-blur-md"
               role="group"
@@ -271,6 +273,16 @@ function Scanner() {
                 Dense Crowd
               </button>
             </div>
+            {!active && (
+              <button
+                type="button"
+                onClick={() => setBatchOpen(true)}
+                className="inline-flex h-9 items-center gap-1.5 rounded-full bg-black/55 px-3 text-xs font-medium text-white/90 ring-1 ring-white/15 backdrop-blur-md hover:bg-black/75"
+              >
+                <Images className="h-3.5 w-3.5" />
+                Batch
+              </button>
+            )}
           </div>
         )}
 
@@ -352,6 +364,15 @@ function Scanner() {
                   <button onClick={() => fileInputRef.current?.click()} disabled={stillBusy} className="inline-flex h-12 items-center justify-center gap-2 rounded-lg bg-white/15 font-medium hover:bg-white/20 disabled:opacity-50">
                     {stillBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <ImageUp className="h-4 w-4" />}
                     {stillBusy ? "Analyzing image…" : "Upload or capture still photo"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBatchOpen(true)}
+                    disabled={stillBusy}
+                    className="inline-flex h-12 items-center justify-center gap-2 rounded-lg bg-white/15 font-medium hover:bg-white/20 disabled:opacity-50"
+                  >
+                    <Images className="h-4 w-4" />
+                    Batch upload multiple photos
                   </button>
                   <button onClick={close} className="h-12 rounded-lg bg-white/10 font-medium">Cancel</button>
                 </div>
@@ -454,6 +475,15 @@ function Scanner() {
           </div>
         )}
       </Modal>
+
+      <BatchUploadModal
+        open={batchOpen}
+        onClose={() => setBatchOpen(false)}
+        draft={draft!}
+        initialMode={stillMode}
+        onModeChange={setStillMode}
+        elapsedSeconds={session.elapsed}
+      />
 
       <Modal dark open={confirm === "end"} onClose={() => setConfirm(null)} title="End attendance?">
         <p className="text-sm text-white/70">{session.count.toLocaleString()} people counted in {time}. The camera will turn off and you’ll review the summary.</p>

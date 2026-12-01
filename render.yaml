@@ -31,8 +31,14 @@ services:
         value: "1"
       - key: GATHERIQ_TORCH_THREADS
         value: "1"
+      - key: ULTRALYTICS_SKIP_REQUIREMENTS_CHECKS
+        value: "1"
       - key: GATHERIQ_CROWD_IDLE_TIMEOUT_S
         value: "60"
+      - key: GATHERIQ_MAX_BATCH_IMAGES
+        value: "15"
+      - key: GATHERIQ_MEMORY_PAUSE_THRESHOLD_MB
+        value: "475"
       - key: ENVIRONMENT
         value: production
       - key: DATABASE_URL

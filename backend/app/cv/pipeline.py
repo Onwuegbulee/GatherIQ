@@ -13,15 +13,39 @@ from pathlib import Path
 from typing import Any
 
 # Cap OpenMP/BLAS thread pools before numpy/torch/cv2 import to prevent
-# per-thread arena RSS bloat inside multi-core Linux containers (e.g. Render 512 MB).
+# per-thread arena RSS bloat inside multi-core Linux containers (e.g. Render 512 MB),
+# and disable runtime pip auto-installs by Ultralytics on invalid image inputs.
 for _thread_env in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
     os.environ.setdefault(_thread_env, "1")
+os.environ.setdefault("ULTRALYTICS_SKIP_REQUIREMENTS_CHECKS", "1")
+os.environ.setdefault("YOLO_AUTOINSTALL", "false")
 
 logger = logging.getLogger("gatheriq.cv")
 
 MAX_INFERENCE_DIM = 640
 DEFAULT_CONF_THRESHOLD = 0.35
 DEFAULT_CROWD_IDLE_TIMEOUT_S = float(os.getenv("GATHERIQ_CROWD_IDLE_TIMEOUT_S", "60"))
+MAX_IMAGE_DIMENSION = int(os.getenv("GATHERIQ_MAX_IMAGE_DIM", "8192"))
+MAX_IMAGE_PIXELS = int(os.getenv("GATHERIQ_MAX_IMAGE_PIXELS", "40000000"))
+MEMORY_PAUSE_THRESHOLD_MB = float(os.getenv("GATHERIQ_MEMORY_PAUSE_THRESHOLD_MB", "475"))
+
+
+def get_process_rss_mb() -> float:
+    """Measure actual current backend process Resident Set Size (RSS) in MiB."""
+    try:
+        import psutil
+
+        return round(psutil.Process(os.getpid()).memory_info().rss / (1024 * 1024), 1)
+    except Exception:
+        try:
+            with open("/proc/self/status", encoding="utf-8") as fh:
+                for line in fh:
+                    if line.startswith("VmRSS:"):
+                        kb = float(line.split()[1])
+                        return round(kb / 1024.0, 1)
+        except Exception:
+            pass
+    return 0.0
 
 
 @dataclass
@@ -37,6 +61,9 @@ class StillImageDetectionResult:
     latency_ms: float = 0.0
     message: str = ""
     mode: str = "standard"
+    rss_mb: float = 0.0
+    memory_threshold_mb: float = MEMORY_PAUSE_THRESHOLD_MB
+    memory_pressure: bool = False
 
 
 @dataclass
@@ -130,28 +157,54 @@ def _resize_for_inference(img: Any, cv2_mod: Any, max_dim: int = MAX_INFERENCE_D
     return cv2_mod.resize(img, (new_w, new_h), interpolation=cv2_mod.INTER_AREA)
 
 
-def _select_jpeg_decode_flag(frame_bytes: bytes, cv2_mod: Any) -> int:
-    """Use OpenCV DCT downscaling on oversized JPEGs to avoid multi-megapixel bitmap spikes."""
-    flag = cv2_mod.IMREAD_COLOR
-    if len(frame_bytes) < 2 or frame_bytes[:2] != b"\xff\xd8":
-        return flag
+def _inspect_image_header(frame_bytes: bytes) -> tuple[str | None, int, int]:
+    """Read image format and dimensions from header without decoding full pixels."""
+    is_known_image = (
+        frame_bytes.startswith(b"\xff\xd8")
+        or frame_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+        or (len(frame_bytes) >= 12 and frame_bytes[:4] == b"RIFF" and frame_bytes[8:12] == b"WEBP")
+        or frame_bytes.startswith(b"BM")
+    )
+    if not is_known_image:
+        return None, 0, 0
     try:
         from PIL import Image
 
         with Image.open(io.BytesIO(frame_bytes)) as pil_im:
-            max_side = max(pil_im.size)
-        if max_side >= 3200:
-            return getattr(cv2_mod, "IMREAD_REDUCED_COLOR_4", flag)
-        if max_side >= 1600:
-            return getattr(cv2_mod, "IMREAD_REDUCED_COLOR_2", flag)
+            w, h = pil_im.size
+            fmt = (pil_im.format or "").upper()
+        if w <= 0 or h <= 0:
+            raise ValueError("Invalid image dimensions.")
+        if max(w, h) > MAX_IMAGE_DIMENSION or (w * h) > MAX_IMAGE_PIXELS:
+            raise ValueError(
+                f"Image dimensions ({w}x{h}) exceed maximum allowed size "
+                f"({MAX_IMAGE_DIMENSION}px max side / {MAX_IMAGE_PIXELS // 1_000_000}MP)."
+            )
+        return fmt, w, h
+    except ValueError:
+        raise
     except Exception:
-        pass
+        return None, 0, 0
+
+
+def _select_jpeg_decode_flag(frame_bytes: bytes, cv2_mod: Any, fmt: str | None, width: int, height: int) -> int:
+    """Use OpenCV DCT downscaling on oversized JPEGs to avoid multi-megapixel bitmap spikes."""
+    flag = cv2_mod.IMREAD_COLOR
+    is_jpeg = fmt == "JPEG" or (len(frame_bytes) >= 2 and frame_bytes[:2] == b"\xff\xd8")
+    if not is_jpeg:
+        return flag
+    max_side = max(width, height)
+    if max_side >= 3200:
+        return getattr(cv2_mod, "IMREAD_REDUCED_COLOR_4", flag)
+    if max_side >= 1600:
+        return getattr(cv2_mod, "IMREAD_REDUCED_COLOR_2", flag)
     return flag
 
 
 def _decode_and_resize_image(frame_bytes: bytes, cv2_mod: Any, np_mod: Any) -> Any:
-    """Decode raw image bytes with minimal transient RAM and resize to <= MAX_INFERENCE_DIM."""
-    decode_flag = _select_jpeg_decode_flag(frame_bytes, cv2_mod)
+    """Validate header dimensions, decode with minimal transient RAM, and resize to <= MAX_INFERENCE_DIM."""
+    fmt, width, height = _inspect_image_header(frame_bytes)
+    decode_flag = _select_jpeg_decode_flag(frame_bytes, cv2_mod, fmt, width, height)
     nparr = np_mod.frombuffer(frame_bytes, np_mod.uint8)
     img = cv2_mod.imdecode(nparr, decode_flag)
     del nparr
@@ -654,18 +707,21 @@ class VisionPipeline:
             annotated_uri = f"data:image/jpeg;base64,{b64_out}"
             del jpg_buf, annotated, img, boxes_np, b64_out
             _reclaim_memory()
+            rss_mb = get_process_rss_mb()
+            memory_pressure = rss_mb >= MEMORY_PAUSE_THRESHOLD_MB if rss_mb > 0 else False
 
             avg_conf = sum(confidences) / len(confidences) if confidences else 0.0
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
             count = len(out_boxes)
             logger.info(
-                "Still-image CV mode=%s frame=%dx%d detected_people=%d avg_conf=%.2f latency=%.1fms",
+                "Still-image CV mode=%s frame=%dx%d detected_people=%d avg_conf=%.2f latency=%.1fms rss=%.1fMB",
                 mode,
                 frame_w,
                 frame_h,
                 count,
                 avg_conf,
                 latency_ms,
+                rss_mb,
             )
 
             mode_label = "Dense Crowd AI (YOLOv8-head)" if use_crowd else "YOLOv8"
@@ -679,9 +735,15 @@ class VisionPipeline:
                 frame_width=frame_w,
                 frame_height=frame_h,
                 latency_ms=latency_ms,
+                mode=mode,
+                rss_mb=rss_mb,
+                memory_threshold_mb=MEMORY_PAUSE_THRESHOLD_MB,
+                memory_pressure=memory_pressure,
                 message=f"Detected {count} {'person' if count == 1 else 'people'} using {mode_label}.",
             )
         except Exception as exc:
+            _reclaim_memory()
+            rss_mb = get_process_rss_mb()
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
             logger.error("Still-image CV error (%.1fms): %s", latency_ms, exc)
             return StillImageDetectionResult(
@@ -689,7 +751,11 @@ class VisionPipeline:
                 count_source="unavailable",
                 is_genuine_ai=False,
                 latency_ms=latency_ms,
-                message=f"Image processing error: {exc}",
+                mode=mode,
+                rss_mb=rss_mb,
+                memory_threshold_mb=MEMORY_PAUSE_THRESHOLD_MB,
+                memory_pressure=rss_mb >= MEMORY_PAUSE_THRESHOLD_MB if rss_mb > 0 else False,
+                message=str(exc) if isinstance(exc, ValueError) else f"Image processing error: {exc}",
             )
 
     def reset_session(self) -> None:

@@ -26,6 +26,14 @@ class ApiError extends Error {
 
 let authToken: string | null = null;
 let refreshTokenVal: string | null = null;
+let refreshInFlight: Promise<boolean> | null = null;
+
+const AUTH_NO_RETRY_PATHS = new Set([
+  "/api/auth/login",
+  "/api/auth/refresh",
+  "/api/auth/setup",
+  "/api/auth/logout",
+]);
 
 function parseTokenString(raw: string | null): string | null {
   if (!raw) return null;
@@ -101,10 +109,25 @@ export function getApiToken(): string | null {
   return authToken;
 }
 
-async function request<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
+async function tryRefreshSession(): Promise<boolean> {
+  if (refreshInFlight) return refreshInFlight;
+  refreshInFlight = (async () => {
+    try {
+      await api.auth.refresh();
+      return true;
+    } catch {
+      return false;
+    } finally {
+      refreshInFlight = null;
+    }
+  })();
+  return refreshInFlight;
+}
+
+async function request<T>(endpoint: string, options: RequestInit = {}, isRetry = false): Promise<T> {
   const token = getApiToken();
   const headers = new Headers(options.headers || {});
-  
+
   if (!headers.has("Content-Type") && !(options.body instanceof FormData)) {
     headers.set("Content-Type", "application/json");
   }
@@ -122,6 +145,15 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
     });
   } catch (err: any) {
     throw new ApiError(`Network error connecting to GatherIQ API: ${err.message}`, 0);
+  }
+
+  if (response.status === 401 && !isRetry && !AUTH_NO_RETRY_PATHS.has(endpoint)) {
+    const refreshed = await tryRefreshSession();
+    if (refreshed) {
+      const nextHeaders = new Headers(options.headers || {});
+      nextHeaders.delete("Authorization");
+      return request<T>(endpoint, { ...options, headers: nextHeaders }, true);
+    }
   }
 
   if (response.status === 204) {
@@ -354,6 +386,33 @@ export const api = {
   },
 
   cv: {
+    status: async () =>
+      request<{
+        is_ready: boolean;
+        status_message: string;
+        crowd_model_loaded: boolean;
+        rss_mb: number;
+        memory_threshold_mb: number;
+        memory_pressure: boolean;
+        max_batch_images: number;
+        max_image_bytes: number;
+        max_image_dimension: number;
+      }>("/api/cv/status"),
+    reclaim: async (unloadCrowd = false) =>
+      request<{
+        is_ready: boolean;
+        status_message: string;
+        crowd_model_loaded: boolean;
+        rss_mb: number;
+        memory_threshold_mb: number;
+        memory_pressure: boolean;
+        max_batch_images: number;
+        max_image_bytes: number;
+        max_image_dimension: number;
+      }>("/api/cv/reclaim", {
+        method: "POST",
+        body: JSON.stringify({ unload_crowd: unloadCrowd }),
+      }),
     detectImage: async (image: string, sessionId?: string, mode: "standard" | "crowd" = "standard") =>
       request<{
         count: number;
@@ -366,6 +425,9 @@ export const api = {
         frame_height: number;
         latency_ms: number;
         message: string;
+        rss_mb?: number;
+        memory_threshold_mb?: number;
+        memory_pressure?: boolean;
       }>("/api/cv/detect-image", {
         method: "POST",
         body: JSON.stringify({
