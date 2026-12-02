@@ -10,7 +10,6 @@ import {
   Info,
   Loader2,
   PauseCircle,
-  Play,
   RefreshCw,
   RotateCcw,
   ShieldAlert,
@@ -38,7 +37,7 @@ import {
 import { cn } from "@/lib/utils";
 import type { AttendanceRecord, SessionDraft } from "@/lib/types";
 
-type BatchRunPhase = "idle" | "running" | "paused_memory" | "paused_user" | "done";
+type BatchRunPhase = "idle" | "running" | "recovering" | "paused_user" | "paused_error" | "done";
 
 interface BatchUploadModalProps {
   open: boolean;
@@ -67,12 +66,22 @@ export function BatchUploadModal({
   const runLockRef = useRef(false);
   const stopRequestedRef = useRef(false);
   const saveLockRef = useRef(false);
+  const activeItemIdRef = useRef<string | null>(null);
+  const unmountedRef = useRef(false);
 
   const [items, setItems] = useState<BatchImageItem[]>([]);
-  itemsRef.current = items;
+  const updateItems = useCallback((updater: (prev: BatchImageItem[]) => BatchImageItem[]) => {
+    setItems((prev) => {
+      const next = updater(prev);
+      itemsRef.current = next;
+      return next;
+    });
+  }, []);
 
   const [batchMode, setBatchMode] = useState<DetectionMode>(initialMode);
   const [phase, setPhase] = useState<BatchRunPhase>("idle");
+  const [pausingAfterCurrent, setPausingAfterCurrent] = useState(false);
+  const [confirmCancelBatch, setConfirmCancelBatch] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [rejectedFiles, setRejectedFiles] = useState<RejectedBatchFile[]>([]);
   const [modeNotice, setModeNotice] = useState<string | null>(null);
@@ -113,9 +122,12 @@ export function BatchUploadModal({
       });
   }, [open]);
 
-  // Revoke object URLs on unmount to avoid browser memory leaks
+  // Track mount lifecycle and revoke object URLs on unmount to avoid browser memory leaks
   useEffect(() => {
+    unmountedRef.current = false;
     return () => {
+      unmountedRef.current = true;
+      stopRequestedRef.current = true;
       for (const item of itemsRef.current) {
         URL.revokeObjectURL(item.previewUrl);
       }
@@ -124,12 +136,18 @@ export function BatchUploadModal({
 
   const summary = useMemo(() => summarizeBatch(items), [items]);
   const processedCount = summary.completedCount + summary.failedCount;
-  const isBusy = phase === "running" || retryingId !== null;
+  const isBusy = phase === "running" || phase === "recovering" || retryingId !== null;
   const progressPct = summary.totalSelected > 0 ? Math.round((processedCount / summary.totalSelected) * 100) : 0;
+  const activeItemIdx = useMemo(() => {
+    const idx = items.findIndex((it) => it.status === "processing");
+    if (idx >= 0) return idx + 1;
+    const waitIdx = items.findIndex((it) => it.status === "waiting");
+    return waitIdx >= 0 ? waitIdx + 1 : summary.totalSelected;
+  }, [items, summary.totalSelected]);
 
   const addFiles = useCallback(
     (fileList: FileList | File[]) => {
-      if (isBusy || savedRecordId) return;
+      if (savedRecordId) return;
       const incoming = Array.from(fileList);
       if (incoming.length === 0) return;
 
@@ -153,12 +171,14 @@ export function BatchUploadModal({
           message: null,
           modeUsed: null,
         }));
-        setItems((prev) => [...prev, ...added]);
-        setPhase((p) => (p === "done" ? "idle" : p));
+        updateItems((prev) => [...prev, ...added]);
+        setConfirmCancelBatch(false);
         setSaveError(null);
+        setMemoryWarning(null);
+        setPhase((p) => (p === "done" || p === "paused_user" || p === "paused_error" ? "idle" : p));
       }
     },
-    [isBusy, maxBatchLimit, savedRecordId]
+    [maxBatchLimit, savedRecordId, updateItems]
   );
 
   const handleModeSelect = (nextMode: DetectionMode) => {
@@ -167,13 +187,14 @@ export function BatchUploadModal({
     onModeChange(nextMode);
     setMemoryWarning(null);
     setSaveError(null);
+    setConfirmCancelBatch(false);
 
-    const hasResults = items.some((it) => it.status === "completed" || it.status === "failed");
+    const hasResults = itemsRef.current.some((it) => it.status === "completed" || it.status === "failed");
     if (hasResults) {
-      setItems((prev) => resetBatchItemsForMode(prev));
+      updateItems((prev) => resetBatchItemsForMode(prev));
       setPhase("idle");
       setModeNotice(
-        `Switched to ${nextMode === "crowd" ? "Dense Crowd" : "Standard"} Mode. Previous counts were cleared so every photo in the next batch uses the selected mode consistently.`
+        `Switched to ${nextMode === "crowd" ? "Dense Crowd" : "Standard"} Mode. Queued photos are automatically reprocessing under the selected mode.`
       );
     } else {
       setModeNotice(null);
@@ -185,7 +206,7 @@ export function BatchUploadModal({
     const target = itemsRef.current.find((it) => it.id === id);
     if (!target || target.status === "processing") return;
     URL.revokeObjectURL(target.previewUrl);
-    setItems((prev) => prev.filter((it) => it.id !== id));
+    updateItems((prev) => prev.filter((it) => it.id !== id));
     if (previewAnnotatedItem?.id === id) setPreviewAnnotatedItem(null);
   };
 
@@ -194,17 +215,19 @@ export function BatchUploadModal({
     for (const item of itemsRef.current) {
       URL.revokeObjectURL(item.previewUrl);
     }
-    setItems([]);
+    updateItems(() => []);
     setRejectedFiles([]);
     setModeNotice(null);
     setMemoryWarning(null);
     setSaveError(null);
     setSavedRecordId(null);
+    setConfirmCancelBatch(false);
+    setPausingAfterCurrent(false);
     setPhase("idle");
   };
 
   const processSingleItem = useCallback(async (item: BatchImageItem, mode: DetectionMode) => {
-    setItems((prev) =>
+    updateItems((prev) =>
       prev.map((it) =>
         it.id === item.id ? { ...it, status: "processing", error: null, message: null } : it
       )
@@ -217,13 +240,17 @@ export function BatchUploadModal({
       const res = await api.cv.detectImage(dataUrl, undefined, mode);
       dataUrl = null; // Release encoded base64 payload immediately
 
+      if (unmountedRef.current) {
+        return { ok: false as const, memoryPressure: false, rssMb: 0 };
+      }
+
       if (typeof res.rss_mb === "number" && res.rss_mb > 0) setRssMb(res.rss_mb);
       if (typeof res.memory_threshold_mb === "number" && res.memory_threshold_mb > 0) {
         setMemoryThresholdMb(res.memory_threshold_mb);
       }
 
       if (!res.is_genuine_ai) {
-        setItems((prev) =>
+        updateItems((prev) =>
           prev.map((it) =>
             it.id === item.id
               ? {
@@ -239,13 +266,14 @@ export function BatchUploadModal({
         return { ok: false as const, memoryPressure: Boolean(res.memory_pressure), rssMb: res.rss_mb ?? 0 };
       }
 
-      setItems((prev) =>
+      const detectedCount = Math.max(0, Math.round(res.count));
+      updateItems((prev) =>
         prev.map((it) =>
           it.id === item.id
             ? {
                 ...it,
                 status: "completed",
-                count: Math.max(0, Math.round(res.count)),
+                count: detectedCount,
                 confidence: res.confidence,
                 latencyMs: res.latency_ms,
                 annotatedImage: res.annotated_image || null,
@@ -260,8 +288,11 @@ export function BatchUploadModal({
       return { ok: true as const, memoryPressure: Boolean(res.memory_pressure), rssMb: res.rss_mb ?? 0 };
     } catch (err: any) {
       dataUrl = null;
+      if (unmountedRef.current) {
+        return { ok: false as const, memoryPressure: false, rssMb: 0 };
+      }
       const errMsg = err?.message || "Could not process this image.";
-      setItems((prev) =>
+      updateItems((prev) =>
         prev.map((it) =>
           it.id === item.id
             ? {
@@ -276,79 +307,141 @@ export function BatchUploadModal({
       );
       return { ok: false as const, memoryPressure: false, rssMb: 0 };
     }
+  }, [updateItems]);
+
+  const ensurePipelineReady = useCallback(async (mode: DetectionMode): Promise<boolean> => {
+    try {
+      const reclaimed = await api.cv.reclaim(mode !== "crowd");
+      if (!unmountedRef.current && reclaimed.rss_mb > 0) setRssMb(reclaimed.rss_mb);
+    } catch {
+      // Fall through to status readiness verification
+    }
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (unmountedRef.current || stopRequestedRef.current) return false;
+      try {
+        const st = await api.cv.status();
+        if (!unmountedRef.current && st.rss_mb > 0) setRssMb(st.rss_mb);
+        if (st.ai_ready) return true;
+      } catch {
+        // Retry once after brief yield
+      }
+      await new Promise((resolve) => setTimeout(resolve, 350));
+    }
+    return true;
   }, []);
 
   const runSequentialBatch = useCallback(
-    async (reclaimBeforeResume = false) => {
-      if (runLockRef.current || savedRecordId) return;
+    async (reclaimFirst = false) => {
+      if (runLockRef.current || savedRecordId || unmountedRef.current) return;
       runLockRef.current = true;
       stopRequestedRef.current = false;
+      setPausingAfterCurrent(false);
       setModeNotice(null);
       setMemoryWarning(null);
       setSaveError(null);
       setPhase("running");
 
       try {
-        if (reclaimBeforeResume) {
-          try {
-            const reclaimed = await api.cv.reclaim(batchMode !== "crowd");
-            if (reclaimed.rss_mb > 0) setRssMb(reclaimed.rss_mb);
-          } catch {
-            // Proceed even if reclaim endpoint fails; inference still runs safely
+        if (reclaimFirst) {
+          setPhase("recovering");
+          await ensurePipelineReady(batchMode);
+          if (!stopRequestedRef.current && !unmountedRef.current) {
+            setPhase("running");
           }
         }
 
-        while (!stopRequestedRef.current) {
-          const nextWaiting = itemsRef.current.find((it) => it.status === "waiting");
+        while (!stopRequestedRef.current && !unmountedRef.current) {
+          const nextWaiting = itemsRef.current.find(
+            (it) => it.status === "waiting" && it.id !== activeItemIdRef.current
+          );
           if (!nextWaiting) {
-            setPhase("done");
+            if (!unmountedRef.current) setPhase("done");
             break;
           }
 
+          activeItemIdRef.current = nextWaiting.id;
           const outcome = await processSingleItem(nextWaiting, batchMode);
+          activeItemIdRef.current = null;
+
+          if (unmountedRef.current) break;
 
           if (stopRequestedRef.current) {
+            setPausingAfterCurrent(false);
             setPhase("paused_user");
             break;
           }
 
           const hasMoreWaiting = itemsRef.current.some((it) => it.status === "waiting");
-          if (outcome.memoryPressure && hasMoreWaiting) {
+          if (hasMoreWaiting && outcome.memoryPressure) {
+            setPhase("recovering");
             setMemoryWarning(
-              `Backend memory reached ${outcome.rssMb.toFixed(1)} MB (safety pause threshold: ${memoryThresholdMb.toFixed(0)} MB under the 512 MB host cap). Batch paused cleanly to avoid crashing — completed counts are preserved. Wait a few seconds and click Resume Batch.`
+              `Server RAM reached ${outcome.rssMb.toFixed(1)} MB (${memoryThresholdMb.toFixed(0)} MB threshold). Reclaiming memory automatically before continuing…`
             );
-            setPhase("paused_memory");
-            break;
+            const ready = await ensurePipelineReady(batchMode);
+            if (unmountedRef.current) break;
+            if (stopRequestedRef.current) {
+              setPausingAfterCurrent(false);
+              setPhase("paused_user");
+              break;
+            }
+            if (!ready) {
+              setMemoryWarning(
+                "AI backend could not confirm readiness after memory reclaim. Completed counts are preserved — click Resume Queue when ready."
+              );
+              setPhase("paused_error");
+              break;
+            }
+            setMemoryWarning(null);
+            setPhase("running");
           }
         }
       } finally {
+        activeItemIdRef.current = null;
         runLockRef.current = false;
+        if (!unmountedRef.current) setPausingAfterCurrent(false);
       }
     },
-    [batchMode, memoryThresholdMb, processSingleItem, savedRecordId]
+    [batchMode, ensurePipelineReady, memoryThresholdMb, processSingleItem, savedRecordId]
   );
 
+  // Automatically start/continue processing whenever waiting images are queued (no Resume button needed)
+  useEffect(() => {
+    if (!open || savedRecordId || runLockRef.current || retryingId !== null) return;
+    if (phase === "paused_user" || phase === "paused_error") return;
+    const hasWaiting = items.some((it) => it.status === "waiting");
+    if (hasWaiting) {
+      void runSequentialBatch(false);
+    }
+  }, [open, items, phase, retryingId, savedRecordId, runSequentialBatch]);
+
   const stopBatch = () => {
+    if (!isBusy) return;
     stopRequestedRef.current = true;
+    setPausingAfterCurrent(true);
   };
 
   const retryFailedItem = async (itemId: string) => {
-    if (runLockRef.current || savedRecordId) return;
+    if (runLockRef.current || savedRecordId || unmountedRef.current) return;
     const target = itemsRef.current.find((it) => it.id === itemId);
     if (!target || target.status !== "failed") return;
 
     runLockRef.current = true;
+    activeItemIdRef.current = itemId;
     setRetryingId(itemId);
     setSaveError(null);
     try {
       await processSingleItem(target, batchMode);
-      setPhase((prev) => {
-        const stillWaiting = itemsRef.current.some((it) => it.status === "waiting");
-        return stillWaiting ? prev : "done";
-      });
+      if (!unmountedRef.current) {
+        setPhase((prev) => {
+          const stillWaiting = itemsRef.current.some((it) => it.status === "waiting");
+          return stillWaiting ? prev : "done";
+        });
+      }
     } finally {
-      setRetryingId(null);
+      activeItemIdRef.current = null;
       runLockRef.current = false;
+      if (!unmountedRef.current) setRetryingId(null);
     }
   };
 
@@ -398,10 +491,27 @@ export function BatchUploadModal({
   };
 
   const handleRequestClose = () => {
-    if (isBusy) {
-      stopRequestedRef.current = true;
+    if (saving) return;
+    if (itemsRef.current.length > 0 && !savedRecordId) {
+      setConfirmCancelBatch(true);
       return;
     }
+    onClose();
+  };
+
+  const confirmDiscardBatch = () => {
+    stopRequestedRef.current = true;
+    for (const item of itemsRef.current) {
+      URL.revokeObjectURL(item.previewUrl);
+    }
+    updateItems(() => []);
+    setRejectedFiles([]);
+    setModeNotice(null);
+    setMemoryWarning(null);
+    setSaveError(null);
+    setConfirmCancelBatch(false);
+    setPausingAfterCurrent(false);
+    setPhase("idle");
     onClose();
   };
 
@@ -516,13 +626,13 @@ export function BatchUploadModal({
           <div
             onDragOver={(e) => {
               e.preventDefault();
-              if (!isBusy) setIsDragging(true);
+              if (!savedRecordId && items.length < maxBatchLimit) setIsDragging(true);
             }}
             onDragLeave={() => setIsDragging(false)}
             onDrop={(e) => {
               e.preventDefault();
               setIsDragging(false);
-              if (!isBusy && e.dataTransfer.files?.length) {
+              if (!savedRecordId && e.dataTransfer.files?.length) {
                 addFiles(e.dataTransfer.files);
               }
             }}
@@ -535,7 +645,7 @@ export function BatchUploadModal({
           >
             <UploadCloud className="h-7 w-7 text-emerald-300" />
             <p className="mt-2 text-sm font-medium">
-              Drag &amp; drop congregation photos here, or select multiple files
+              Drag &amp; drop congregation photos here, or select multiple files to count automatically
             </p>
             <p className="mt-1 text-xs text-white/55">
               JPG, JPEG, PNG, WEBP • Up to {maxBatchLimit} photos per batch • Max 20 MB raw (auto-scaled &gt;1.5 MB)
@@ -543,7 +653,7 @@ export function BatchUploadModal({
             <div className="mt-3 flex flex-wrap justify-center gap-2">
               <button
                 type="button"
-                disabled={isBusy || items.length >= maxBatchLimit}
+                disabled={Boolean(savedRecordId) || items.length >= maxBatchLimit}
                 onClick={() => fileInputRef.current?.click()}
                 className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-white/15 px-3.5 text-xs font-medium hover:bg-white/25 disabled:opacity-50"
               >
@@ -597,26 +707,39 @@ export function BatchUploadModal({
             </div>
           )}
 
-          {/* Memory safety pause warning */}
+          {/* Automatic memory recovery / interruption banner */}
           {memoryWarning && (
             <div className="flex items-start gap-2.5 rounded-xl border border-amber-400/40 bg-amber-500/15 p-3.5 text-xs text-amber-100">
               <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
               <div className="space-y-1">
-                <p className="font-semibold text-amber-200">Memory Safety Pause Triggered</p>
+                <p className="font-semibold text-amber-200">
+                  {phase === "recovering" ? "Automatic Memory Recovery" : "Queue Recovery Notice"}
+                </p>
                 <p>{memoryWarning}</p>
               </div>
             </div>
           )}
 
-          {/* Batch progress bar & action controls */}
+          {/* Batch progress bar & deliberate Pause/Resume controls */}
           {items.length > 0 && (
-            <div className="space-y-2 rounded-2xl border border-white/10 bg-white/[0.04] p-3.5">
+            <div className="space-y-2 rounded-2xl border border-white/10 bg-white/[0.04] p-3.5" data-testid="batch-queue-status">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <span className="font-medium text-white/85">
-                  Progress: {processedCount} of {summary.totalSelected} processed ({summary.completedCount} completed,{" "}
-                  {summary.failedCount} failed)
+                <span className="font-medium text-white/90">
+                  {phase === "running"
+                    ? `Processing image ${activeItemIdx} of ${summary.totalSelected}`
+                    : phase === "recovering"
+                      ? `Preparing image ${activeItemIdx} of ${summary.totalSelected}…`
+                      : phase === "paused_user"
+                        ? `Queue paused (${summary.waitingCount} remaining)`
+                        : phase === "paused_error"
+                          ? `Queue interrupted (${summary.waitingCount} remaining)`
+                          : `Batch Completed: ${summary.completedCount} of ${summary.totalSelected} succeeded${
+                              summary.failedCount > 0 ? `, ${summary.failedCount} failed` : ""
+                            }`}
                 </span>
-                <span className="tabular-nums text-white/60">{progressPct}%</span>
+                <span className="tabular-nums text-white/65">
+                  Completed: {summary.completedCount} of {summary.totalSelected} • Failed: {summary.failedCount} of {summary.totalSelected} ({progressPct}%)
+                </span>
               </div>
               <div className="h-2 w-full overflow-hidden rounded-full bg-white/10">
                 <div
@@ -625,37 +748,31 @@ export function BatchUploadModal({
                 />
               </div>
 
-              <div className="flex flex-wrap items-center gap-2 pt-1">
-                {phase === "running" ? (
-                  <button
-                    type="button"
-                    onClick={stopBatch}
-                    className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-amber-500 px-3.5 text-xs font-semibold text-slate-950 hover:bg-amber-400"
-                  >
-                    <Square className="h-3.5 w-3.5" fill="currentColor" />
-                    Stop After Current Image
-                  </button>
-                ) : summary.waitingCount > 0 ? (
-                  <button
-                    type="button"
-                    disabled={retryingId !== null}
-                    onClick={() => void runSequentialBatch(phase === "paused_memory")}
-                    className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-brand px-4 text-xs font-semibold text-white hover:bg-brand-dark disabled:opacity-50"
-                  >
-                    {phase === "paused_memory" || phase === "paused_user" ? (
-                      <>
-                        <PauseCircle className="h-4 w-4" />
-                        Resume Batch ({summary.waitingCount} left)
-                      </>
-                    ) : (
-                      <>
-                        <Play className="h-3.5 w-3.5" fill="currentColor" />
-                        Start Batch Processing ({summary.waitingCount})
-                      </>
-                    )}
-                  </button>
-                ) : null}
-              </div>
+              {(phase === "running" || phase === "recovering" || ((phase === "paused_user" || phase === "paused_error") && summary.waitingCount > 0)) && (
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  {phase === "running" || phase === "recovering" ? (
+                    <button
+                      type="button"
+                      disabled={pausingAfterCurrent}
+                      onClick={stopBatch}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-amber-500 px-3.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-60"
+                    >
+                      <Square className="h-3.5 w-3.5" fill="currentColor" />
+                      {pausingAfterCurrent ? "Pausing After Current Image…" : "Pause Queue"}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={retryingId !== null}
+                      onClick={() => void runSequentialBatch(phase === "paused_error")}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-brand px-4 text-xs font-semibold text-white hover:bg-brand-dark disabled:opacity-50"
+                    >
+                      <PauseCircle className="h-4 w-4" />
+                      Resume Queue ({summary.waitingCount} left)
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
@@ -849,6 +966,28 @@ export function BatchUploadModal({
             </div>
           )}
 
+          {confirmCancelBatch && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-400/40 bg-red-500/15 px-4 py-3 text-xs text-red-100">
+              <span>Discard this batch and its counted results? No attendance record will be saved.</span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setConfirmCancelBatch(false)}
+                  className="rounded-lg bg-white/15 px-3 py-1.5 font-medium text-white hover:bg-white/25"
+                >
+                  Keep Batch
+                </button>
+                <button
+                  type="button"
+                  onClick={confirmDiscardBatch}
+                  className="rounded-lg bg-red-600 px-3 py-1.5 font-semibold text-white hover:bg-red-500"
+                >
+                  Discard &amp; Cancel
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Footer actions */}
           <div className="flex flex-col-reverse gap-2 pt-1 sm:flex-row sm:justify-end">
             <button
@@ -857,7 +996,7 @@ export function BatchUploadModal({
               onClick={handleRequestClose}
               className="h-11 rounded-xl bg-white/10 px-5 text-sm font-medium hover:bg-white/15 disabled:opacity-50"
             >
-              {isBusy ? "Stop & Cancel" : "Cancel"}
+              Cancel Batch
             </button>
             <button
               type="button"

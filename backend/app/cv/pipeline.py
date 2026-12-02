@@ -273,7 +273,8 @@ def _fuse_head_and_yunet_boxes(
         ya = max(1e-9, (yx2 - yx1) * (yy2 - yy1))
         ycx, ycy = (yx1 + yx2) * 0.5, (yy1 + yy2) * 0.5
         duplicate = False
-        for hx1, hy1, hx2, hy2, _ in kept:
+        subsumed: list[int] = []
+        for idx, (hx1, hy1, hx2, hy2, hconf) in enumerate(kept):
             inter = max(0.0, min(yx2, hx2) - max(yx1, hx1)) * max(0.0, min(yy2, hy2) - max(yy1, hy1))
             if inter <= 0.0:
                 continue
@@ -281,14 +282,21 @@ def _fuse_head_and_yunet_boxes(
             iou = inter / max(1e-9, ya + ha - inter)
             iomin = inter / min(ya, ha)
             hcx, hcy = (hx1 + hx2) * 0.5, (hy1 + hy2) * 0.5
-            center_in = (
-                (hx1 <= ycx <= hx2 and hy1 <= ycy <= hy2)
-                or (yx1 <= hcx <= yx2 and yy1 <= hcy <= yy2)
-            )
-            if iou >= iou_thresh or (center_in and iomin >= iomin_thresh):
+            y_in_h = hx1 <= ycx <= hx2 and hy1 <= ycy <= hy2
+            h_in_y = yx1 <= hcx <= yx2 and yy1 <= hcy <= yy2
+
+            # High-confidence full-face detection subsumes small lower-confidence facial fragments inside it
+            if yconf >= 0.70 and h_in_y and ha < 0.40 * ya and hconf < yconf and (inter / ha) >= 0.65:
+                subsumed.append(idx)
+                continue
+
+            if iou >= iou_thresh or ((y_in_h or (h_in_y and ha >= 0.40 * ya)) and iomin >= iomin_thresh):
                 duplicate = True
                 break
         if not duplicate:
+            if subsumed:
+                sub_set = set(subsumed)
+                kept = [b for idx, b in enumerate(kept) if idx not in sub_set]
             kept.append((yx1, yy1, yx2, yy2, yconf))
     return kept
 

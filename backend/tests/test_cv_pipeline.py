@@ -518,6 +518,19 @@ def test_dense_crowd_occlusion_fusion_and_deduplication():
     fused = _fuse_head_and_yunet_boxes(head_boxes, yunet_boxes)
     assert len(fused) == 2
 
+    # High-confidence close-up full faces subsume small facial fragments (e.g. eye/mouth boxes inside them)
+    closeup_heads = [
+        (0.3839, 0.1785, 0.5403, 0.2860, 0.60),  # eye fragment inside top face
+        (0.2396, 0.3096, 0.4124, 0.4454, 0.34),  # mouth fragment inside top face
+    ]
+    closeup_yunet = [
+        (0.2670, 0.1550, 0.7740, 0.4480, 0.88),  # top full face
+        (0.2610, 0.3480, 0.7960, 0.7390, 0.81),  # bottom full face
+    ]
+    closeup_fused = _fuse_head_and_yunet_boxes(closeup_heads, closeup_yunet)
+    assert len(closeup_fused) == 2
+    assert all(b[4] >= 0.81 for b in closeup_fused)
+
     # Hands/sleeves/blank negative frame returns 0 detections in crowd mode
     import cv2
 
