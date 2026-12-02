@@ -13,7 +13,7 @@ import { ServiceIcon } from "@/lib/service-meta";
 import { useUI } from "@/components/ui-provider";
 import { useApp } from "@/context/app-context";
 import { avg, chronological, growth, runningAverage, sessionsPerMonth, sundaySeries, topBy, trendPoints, weekdayAverages } from "@/lib/stats";
-import { cn, formatDate, formatMinutes, todayISO } from "@/lib/utils";
+import { cn, formatDashboardDate, formatDate, formatGreetingTitle, formatMinutes, getTimeBasedGreeting, todayISO } from "@/lib/utils";
 
 function EmptyChart({ message, actionLabel, onAction }: { message: string; actionLabel?: string; onAction?: () => void }) {
   return (
@@ -34,7 +34,7 @@ function EmptyChart({ message, actionLabel, onAction }: { message: string; actio
 export default function DashboardPage() {
   const { records, settings, dataLoading, dataError, refreshData } = useApp();
   const ui = useUI();
-  const [greeting, setGreeting] = useState("Good morning");
+  const [greeting, setGreeting] = useState("");
   const [today, setToday] = useState("");
   const [range, setRange] = useState(8);
   const [tab, setTab] = useState<"All" | "Confirmed" | "Pending">("All");
@@ -42,9 +42,32 @@ export default function DashboardPage() {
   const [savedNotice, setSavedNotice] = useState<{ id: string; count: number; serviceName: string } | null>(null);
 
   useEffect(() => {
-    const h = new Date().getHours();
-    setGreeting(h < 12 ? "Good morning" : h < 17 ? "Good afternoon" : "Good evening");
-    setToday(new Intl.DateTimeFormat("en-GB", { weekday: "long", day: "numeric", month: "long", year: "numeric" }).format(new Date()));
+    const syncLocalClock = () => {
+      const now = new Date();
+      const nextGreeting = getTimeBasedGreeting(now);
+      const nextToday = formatDashboardDate(now);
+      setGreeting((prev) => (prev === nextGreeting ? prev : nextGreeting));
+      setToday((prev) => (prev === nextToday ? prev : nextToday));
+    };
+
+    syncLocalClock();
+    const intervalId = window.setInterval(syncLocalClock, 30_000);
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        syncLocalClock();
+      }
+    };
+
+    window.addEventListener("focus", syncLocalClock);
+    window.addEventListener("pageshow", syncLocalClock);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener("focus", syncLocalClock);
+      window.removeEventListener("pageshow", syncLocalClock);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
   }, []);
 
   useEffect(() => {
@@ -100,12 +123,12 @@ export default function DashboardPage() {
     return () => clearInterval(id);
   }, [insights.length]);
 
-  const churchName = settings.churchName.trim();
+  const headerTitle = formatGreetingTitle(greeting, settings.churchName);
 
   return (
     <>
       <PageHeader
-        title={`${greeting}${churchName ? `, ${churchName}` : ""}.`}
+        title={headerTitle}
         description={`Here's an overview of your church attendance.${today ? ` ${today}.` : ""}`}
         actions={<Button onClick={ui.openNewAttendance}><Plus className="h-4 w-4" />New Attendance</Button>}
       />

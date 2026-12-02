@@ -27,3 +27,34 @@ export const todayISO = () => {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 };
+
+export type TimeBasedGreeting = "Good Morning" | "Good Afternoon" | "Good Evening";
+
+/** Computes a time-of-day greeting using the browser's local clock (`getHours()`). */
+export function getTimeBasedGreeting(date: Date = new Date()): TimeBasedGreeting {
+  const rawHour = date.getHours();
+  const hour = Number.isFinite(rawHour) ? rawHour : new Date().getHours();
+  if (hour < 12) return "Good Morning";
+  if (hour < 17) return "Good Afternoon";
+  return "Good Evening";
+}
+
+/** Formats the current browser-local calendar date shown under the dashboard greeting. */
+export function formatDashboardDate(date: Date = new Date()): string {
+  const validDate = Number.isFinite(date.getTime()) ? date : new Date();
+  return new Intl.DateTimeFormat("en-GB", {
+    weekday: "long",
+    day: "numeric",
+    month: "long",
+    year: "numeric",
+  }).format(validDate);
+}
+
+/** Builds a hydration-safe Church Admin greeting title preserving the church-name format. */
+export function formatGreetingTitle(greeting: string, churchName?: string | null): string {
+  const trimmedChurch = (churchName ?? "").trim();
+  if (!greeting) {
+    return trimmedChurch ? `${trimmedChurch}.` : "\u00A0";
+  }
+  return `${greeting}${trimmedChurch ? `, ${trimmedChurch}` : ""}.`;
+}
