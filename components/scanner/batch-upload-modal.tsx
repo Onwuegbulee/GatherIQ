@@ -322,13 +322,13 @@ export function BatchUploadModal({
       try {
         const st = await api.cv.status();
         if (!unmountedRef.current && st.rss_mb > 0) setRssMb(st.rss_mb);
-        if (st.ai_ready) return true;
+        if (st.is_ready) return true;
       } catch {
         // Retry once after brief yield
       }
       await new Promise((resolve) => setTimeout(resolve, 350));
     }
-    return true;
+    return false;
   }, []);
 
   const runSequentialBatch = useCallback(
